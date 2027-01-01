@@ -1,0 +1,8 @@
+[
+  {"name": "Sample Card Sleeves (60)", "descr": "Sample item. Edit or hide it in the Manage tab.", "cents": 850, "stock": 60, "tiers": [{"qty": 10, "cents": 780}]},
+  {"name": "Sample Single Card", "descr": "Sample item. Near mint.", "cents": 3200, "stock": 1},
+  {"name": "Sample Elite Box", "descr": "Sample item that is sold out.", "cents": 7500, "stock": 0},
+  {"name": "Sample Booster Box, Next Set", "descr": "Sample pre-order.", "cents": 18500, "stock": 12, "eta": "End Feb", "tiers": [{"qty": 6, "cents": 17900}]},
+  {"name": "Sample Booster Pack", "descr": "Sample item with two bulk prices.", "cents": 950, "stock": 300, "tiers": [{"qty": 36, "cents": 920}, {"qty": 100, "cents": 890}]},
+  {"name": "Sample Booster Box", "descr": "Sample item. Sealed, with shrink wrap.", "cents": 16800, "stock": 8}
+]

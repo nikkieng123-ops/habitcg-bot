@@ -1,0 +1,61 @@
+# HABITCG Telegram shop
+
+A Telegram bot with a shop that opens inside Telegram. One program runs both.
+
+## Go live
+
+1. **Create the bot.** In Telegram, message @BotFather, send `/newbot` and follow the steps. It gives you a token. Keep it private: anyone who has it controls your bot.
+2. **Put these files on a host** that can run a Dockerfile, gives you an `https://` address, keeps running all the time and has a permanent disk (often called a volume).
+3. **Attach the disk at `/data`.** Products, orders and photos are kept there. Without it, they are lost at each restart or update.
+4. **Enter the settings below** in the host's settings page, under "variables" or "environment", then start it.
+5. **Open your bot and press Start.** Send `/id` to get your Telegram ID, put it in `ADMIN_IDS` and restart. A Manage tab then appears in your shop.
+
+| Setting | What to enter |
+| --- | --- |
+| `BOT_TOKEN` | The token from @BotFather |
+| `PUBLIC_URL` | The https address from your host |
+| `ADMIN_IDS` | Your Telegram ID. For several people, separate with commas |
+| `PAYNOW_ID` | Your PayNow mobile number, like `+6591234567`, or your UEN |
+| `PAYNOW_NAME` | The name customers should see when paying |
+| `SUPPORT_USERNAME` | The Telegram username customers can message for help |
+| `UPDATES_CHAT_ID` | Optional. The group that gets order updates (see below) |
+
+The host normally sets `PORT` itself. If it asks, the program uses 8080.
+
+The shop refuses orders until both PayNow settings are filled in.
+
+## Before you tell customers
+
+- Place a small real order yourself. Check that the PayNow QR shows the right name and amount in your bank app, and that the money arrives.
+- Each admin must press Start on the bot once, or Telegram won't deliver order alerts to them.
+- Remove the sample products in the Manage tab.
+- Check the delivery fee and shop terms in `shop.json`. They are placeholders.
+
+## Day to day
+
+- **New payment:** you get the screenshot in Telegram with Approve and Reject buttons. Check your bank first, because screenshots can be faked.
+- **Approve** confirms the deposit and reserves the items. **Reject** cancels the order and puts the stock back.
+- **Balance:** the customer pays it from their Orders tab and uploads another screenshot for you to approve. If they pay in cash, open the order in Manage and tap **Balance received**. Only then can you mark it sent. Rejecting a balance screenshot keeps the order open.
+- **Products:** in the Manage tab, add one, paste a whole list with **Add a list**, edit or remove them. **Remove all sold out** clears everything at zero stock, except items held in an open order.
+- **Invoices:** sent to the customer when they order and again when you approve payment. They can also send `/invoice` or `/history`, or look in the Orders tab.
+- **Who has paid and what you owe:** send `/summary` to the bot.
+- **Delivery options, terms, welcome message and payment time limit:** edit `shop.json`, then restart. If you change the time limit or the deposit, update the terms too. `deposit_percent` is 20; use 0 to take full payment. Changes affect new orders only.
+
+## Order updates for another bot
+
+The shop can post every order change to a Telegram group: new order, customer says paid, deposit paid, paid in full, sent, unpaid, cancelled or rejected. Each update has the order number, customer, items, total and running totals. Addresses and phone numbers are left out.
+
+1. Create a private group with you, your shop bot and your other bot.
+2. In @BotFather, turn on **Bot-to-Bot Communication Mode** for both bots.
+3. Make the other bot an admin in the group, and turn off its **Group Privacy** in @BotFather.
+4. Send `/id` in the group. Put that number, including the minus sign, in `UPDATES_CHAT_ID` and restart.
+
+The other bot's own program must also be able to handle messages from bots. "Customer says paid" is not proof of payment. Only "DEPOSIT PAID" and "PAID IN FULL" mean you confirmed it.
+
+## Good to know
+
+- Run only one copy at a time.
+- Back up the `/data` disk. It holds customer names, addresses and payment screenshots, so keep it private.
+- The deposit is a share of the whole total, including delivery.
+- There is no time limit on the balance, and the bot doesn't send balance reminders.
+- Refunds are done by you, outside the bot.

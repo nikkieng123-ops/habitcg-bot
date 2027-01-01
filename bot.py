@@ -1,0 +1,846 @@
+"""HABITCG shop: Telegram bot + Mini App in one process.
+
+Settings come from environment variables (see README.md) and shop.json.
+"""
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import os
+import secrets
+import sqlite3
+import time
+from pathlib import Path
+from urllib.parse import parse_qsl
+
+import aiohttp
+import segno
+from aiohttp import web
+
+log = logging.getLogger("shop")
+HERE = Path(__file__).parent
+MAX_UPLOAD = 8 * 1024 * 1024
+AUTH_MAX_AGE = 24 * 3600
+DETAIL_FIELDS = {"name": 80, "address": 200, "unit": 30, "postal": 12, "contact": 30}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS products(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, descr TEXT NOT NULL DEFAULT '',
+  cents INTEGER NOT NULL, stock INTEGER NOT NULL DEFAULT 0, sold INTEGER NOT NULL DEFAULT 0,
+  preorder INTEGER NOT NULL DEFAULT 0, eta TEXT NOT NULL DEFAULT '',
+  tiers TEXT NOT NULL DEFAULT '[]', photo TEXT NOT NULL DEFAULT '',
+  hidden INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS orders(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, username TEXT NOT NULL,
+  status TEXT NOT NULL, items TEXT NOT NULL, fee INTEGER NOT NULL, total INTEGER NOT NULL,
+  deposit INTEGER NOT NULL,
+  delivery TEXT NOT NULL, details TEXT NOT NULL, created INTEGER NOT NULL,
+  expires INTEGER NOT NULL, proof TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS orders_user ON orders(user_id);
+CREATE TABLE IF NOT EXISTS profiles(user_id INTEGER PRIMARY KEY, details TEXT NOT NULL);
+"""
+
+# An order goes unpaid > review > deposit > review2 > paid > done.
+# "review" is the first payment being checked and "review2" is the balance.
+# Without a deposit it goes straight from review to paid.
+STATUS_TEXT = {"unpaid": "Waiting for payment", "review": "Payment being checked",
+               "deposit": "Deposit paid, balance due", "review2": "Balance payment being checked",
+               "paid": "PAID IN FULL", "done": "PAID IN FULL, sent or handed over",
+               "rejected": "Cancelled, payment not confirmed", "expired": "Cancelled, not paid in time",
+               "cancelled": "Cancelled", "refused": "Cancelled by the shop"}
+OPEN_STATUSES = {"unpaid": "Waiting for first payment", "review": "First payment to check",
+                 "deposit": "Balance customers owe you", "review2": "Balance payment to check",
+                 "paid": "Paid in full, you owe the items"}
+UPDATE_TITLES = {"unpaid": "🆕 NEW ORDER, waiting for payment", "review": "🔎 CUSTOMER SAYS PAID, check your bank",
+                 "deposit": "💰 DEPOSIT PAID, balance still owed to you",
+                 "review2": "🔎 CUSTOMER SAYS BALANCE PAID, check your bank",
+                 "paid": "✅ PAID IN FULL, you owe the items", "done": "📦 COMPLETED, items sent or handed over",
+                 "rejected": "❌ PAYMENT REJECTED, order cancelled", "expired": "⌛ NOT PAID IN TIME, order cancelled",
+                 "cancelled": "🚫 CUSTOMER CANCELLED, not paid",
+                 "refused": "🚫 YOU CANCELLED, settle the deposit with the customer"}
+
+# action -> {status it starts from: new status}
+TRANSITIONS = {
+    "approve": {"review": "deposit", "review2": "paid"},
+    "reject": {"review": "rejected", "review2": "deposit"},
+    "balance": {"deposit": "paid"},
+    "refuse": {"deposit": "refused"},
+    "done": {"paid": "done"},
+}
+BUTTONS = {"review": [("✅ Approve", "approve"), ("❌ Reject", "reject")],
+           "review2": [("✅ Approve balance", "approve"), ("❌ Reject", "reject")],
+           "deposit": [("💵 Balance received", "balance")], "paid": [("📦 Mark sent / handed over", "done")]}
+
+
+class Problem(Exception):
+    """An error that is safe to show to the person."""
+
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.message, self.status = message, status
+
+
+def money(cents):
+    return f"${cents / 100:,.2f}"
+
+
+def order_ref(order_id):
+    return f"HB{order_id:05d}"
+
+
+def unit_price(product, qty):
+    """Base price, or the best bulk tier that this quantity reaches."""
+    price = product["cents"]
+    for tier in json.loads(product["tiers"]):
+        if qty >= tier["qty"]:
+            price = min(price, tier["cents"])
+    return price
+
+
+def paid_so_far(order):
+    if order["status"] in ("paid", "done"):
+        return order["total"]
+    return order["deposit"] if order["status"] in ("deposit", "review2", "refused") else 0
+
+
+def amount_due(order):
+    """What this order's current step is about: the first payment, the balance, or the whole sale."""
+    if order["status"] in ("deposit", "review2"):
+        return order["total"] - order["deposit"]
+    return order["total"] if order["status"] == "paid" else order["deposit"]
+
+
+def whole(value, label, low, high):
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise Problem(f"{label} isn't valid.")
+    return value
+
+
+def paynow_payload(proxy, name, cents, ref):
+    """PayNow QR text (EMV format) with the amount and reference filled in."""
+
+    def field(tag, value):
+        return f"{tag}{len(value):02d}{value}"
+
+    is_mobile = proxy.startswith("+")
+    account = (field("00", "SG.PAYNOW") + field("01", "0" if is_mobile else "2")
+               + field("02", proxy) + field("03", "0"))
+    text = (field("00", "01") + field("01", "12") + field("26", account) + field("52", "0000")
+            + field("53", "702") + field("54", f"{cents / 100:.2f}") + field("58", "SG")
+            + field("59", name[:25]) + field("60", "Singapore")
+            + field("62", field("01", ref)) + "6304")
+    crc = 0xFFFF
+    for byte in text.encode():
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021 if crc & 0x8000 else crc << 1) & 0xFFFF
+    return f"{text}{crc:04X}"
+
+
+def image_type(data):
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    raise Problem("Please upload a JPG, PNG or WEBP picture.")
+
+
+def check_init_data(init_data, token, now=None):
+    """Verify Telegram's signature and return the signed-in user."""
+    try:
+        pairs = dict(parse_qsl(init_data, strict_parsing=True))
+    except ValueError:
+        raise Problem("Please open the shop from the Telegram bot.", 401)
+    given = pairs.pop("hash", "")
+    text = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+    key = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
+    want = hmac.new(key, text.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(want.encode(), given.encode()):
+        raise Problem("Please open the shop from the Telegram bot.", 401)
+    try:
+        age = (now or time.time()) - int(pairs["auth_date"])
+        user = json.loads(pairs["user"])
+        user["id"] = int(user["id"])
+    except (KeyError, ValueError, TypeError):
+        raise Problem("Please open the shop from the Telegram bot.", 401)
+    if age > AUTH_MAX_AGE:
+        raise Problem("This page has been open too long. Close it and open the shop again.", 401)
+    return user
+
+
+class Shop:
+    def __init__(self, env=os.environ):
+        self.token = env["BOT_TOKEN"]
+        self.url = env["PUBLIC_URL"].rstrip("/")
+        self.admins = {int(x) for x in env.get("ADMIN_IDS", "").replace(" ", "").split(",") if x}
+        self.paynow_id = env.get("PAYNOW_ID", "").replace(" ", "")
+        self.paynow_name = env.get("PAYNOW_NAME", "").strip()
+        self.support = env.get("SUPPORT_USERNAME", "").strip().lstrip("@")
+        self.updates_chats = [int(x) for x in env.get("UPDATES_CHAT_ID", "").replace(" ", "").split(",") if x]
+        self.api = env.get("TELEGRAM_API", "https://api.telegram.org").rstrip("/")
+        self.config = json.loads((HERE / "shop.json").read_text(encoding="utf-8"))
+        percent = self.config["deposit_percent"]
+        if not isinstance(percent, int) or not 0 <= percent <= 100:
+            raise SystemExit("deposit_percent in shop.json must be a whole number from 0 to 100.")
+        self.data = Path(env.get("DATA_DIR", HERE / "data"))
+        for folder in ("photos", "proofs"):
+            (self.data / folder).mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.data / "shop.db")
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(SCHEMA)
+        self.http = None
+        self.background = set()
+        if not self.db.execute("SELECT 1 FROM products").fetchone():
+            self.add_samples()
+
+    def add_samples(self):
+        samples = json.loads((HERE / "samples.json").read_text(encoding="utf-8"))
+        with self.db:
+            for p in samples:
+                self.db.execute(
+                    "INSERT INTO products(name,descr,cents,stock,preorder,eta,tiers) VALUES(?,?,?,?,?,?,?)",
+                    (p["name"], p["descr"], p["cents"], p["stock"], int(bool(p.get("eta"))),
+                     p.get("eta", ""), json.dumps(p.get("tiers", []))))
+
+    # ---------- Telegram ----------
+
+    async def call(self, method, _photo=None, **params):
+        try:
+            if _photo:
+                form = aiohttp.FormData()
+                for key, value in params.items():
+                    form.add_field(key, value if isinstance(value, str) else json.dumps(value))
+                form.add_field(_photo[0], _photo[1], filename=_photo[2])
+                body = {"data": form}
+            else:
+                body = {"json": params}
+            async with self.http.post(f"{self.api}/bot{self.token}/{method}",
+                                      timeout=aiohttp.ClientTimeout(total=70), **body) as resp:
+                answer = await resp.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as err:
+            # Only the error type: the full text can contain the token.
+            log.warning("Telegram %s failed: %s", method, type(err).__name__)
+            return None
+        if not answer.get("ok"):
+            log.warning("Telegram %s refused: %s", method, answer.get("description"))
+            return None
+        return answer["result"]
+
+    def later(self, coroutine):
+        """Run a notification without making the customer wait for it."""
+        task = asyncio.create_task(coroutine)
+        self.background.add(task)
+        task.add_done_callback(self.background.discard)
+
+    def shop_button(self, text="🛍 Open the shop"):
+        return {"inline_keyboard": [[{"text": text, "web_app": {"url": self.url}}]]}
+
+    async def tell(self, user_id, text):
+        await self.call("sendMessage", chat_id=user_id, text=text,
+                        reply_markup=self.shop_button("View my orders"))
+
+    def order_text(self, order):
+        details = json.loads(order["details"])
+        who = f"@{order['username']}" if order["username"] else f"user {order['user_id']}"
+        lines = [f"Order {order_ref(order['id'])} from {who}", ""]
+        lines += [f"{i['qty']} x {i['name']} @ {money(i['cents'])}" for i in json.loads(order["items"])]
+        lines += ["", f"Total: {money(order['total'])}", f"{order['delivery']} ({money(order['fee'])})"]
+        if order["deposit"] < order["total"]:
+            lines += [f"Deposit: {money(order['deposit'])}", f"Balance: {money(order['total'] - order['deposit'])}"]
+        lines += [details[f] for f in DETAIL_FIELDS if details.get(f)]
+        return "\n".join(lines)
+
+    def buttons(self, order):
+        """Each button carries the status it was made for, so an old button can't approve a newer payment."""
+        row = [{"text": text, "callback_data": f"o:{action}:{order['id']}:{order['status']}"}
+               for text, action in BUTTONS.get(order["status"], [])]
+        return {"inline_keyboard": [row] if row else []}
+
+    def invoice_text(self, order):
+        """The customer's invoice as a Telegram message."""
+        details = json.loads(order["details"])
+        day = time.strftime("%d %b %Y", time.gmtime(order["created"] + 8 * 3600))  # Singapore time
+        items = json.loads(order["items"])
+        lines = [f"🧾 INVOICE {order_ref(order['id'])}", f"{self.config['name']}, {day}",
+                 f"Billed to: {details['name']}", ""]
+        lines += [f"{i['qty']} x {i['name']} @ {money(i['cents'])} = {money(i['qty'] * i['cents'])}"
+                  for i in items[:30]]
+        if len(items) > 30:
+            lines.append(f"...and {len(items) - 30} more, listed in the shop")
+        lines += [f"{order['delivery']}: {money(order['fee'])}", "", f"TOTAL: {money(order['total'])}"]
+        if order["deposit"] < order["total"] and order["status"] not in ("rejected", "expired", "cancelled"):
+            lines += [f"Deposit: {money(order['deposit'])}", f"Balance: {money(order['total'] - order['deposit'])}",
+                      f"Paid so far: {money(paid_so_far(order))}"]
+        lines += [f"Status: {STATUS_TEXT[order['status']]}"]
+        return "\n".join(lines)
+
+    async def send_invoice(self, order_id):
+        order = self.order(order_id)
+        button = "Pay now" if order["status"] in ("unpaid", "deposit") else "View my orders"
+        await self.call("sendMessage", chat_id=order["user_id"], text=self.invoice_text(order),
+                        reply_markup=self.shop_button(button))
+
+    def totals(self):
+        found = {status: [0, 0] for status in OPEN_STATUSES}
+        marks = ",".join("?" * len(found))
+        for order in self.db.execute(f"SELECT * FROM orders WHERE status IN({marks})", tuple(found)):
+            found[order["status"]][0] += 1
+            found[order["status"]][1] += amount_due(order)
+        return "\n".join(f"{OPEN_STATUSES[key]}: {n}" + (f" ({money(cents)})" if n else "")
+                         for key, (n, cents) in found.items())
+
+    def post_update(self, order_id):
+        """Tell the owner's updates chat that an order changed. Leaves out addresses and phone numbers."""
+        if not self.updates_chats:
+            return
+        order = self.order(order_id)
+        items = ", ".join(f"{i['qty']} x {i['name']}" for i in json.loads(order["items"]))
+        text = (f"{UPDATE_TITLES[order['status']]}\nOrder: {order_ref(order_id)}\n"
+                f"Customer: {self.customer(order)}\nItems: {items[:2500]}\nTotal: {money(order['total'])}\n"
+                f"Paid so far: {money(paid_so_far(order))}\n"
+                f"Delivery: {order['delivery']}\n\n{self.totals()}")
+        for chat in self.updates_chats:
+            self.later(self.call("sendMessage", chat_id=chat, text=text))
+
+    @staticmethod
+    def customer(order):
+        name = json.loads(order["details"])["name"]
+        return f"{name} (@{order['username']})" if order["username"] else name
+
+    def summary(self):
+        text = [self.totals()]
+        for status, label in OPEN_STATUSES.items():
+            rows = self.db.execute("SELECT * FROM orders WHERE status=? ORDER BY id LIMIT 20", (status,)).fetchall()
+            if rows:
+                text.append(f"{label}:\n" + "\n".join(
+                    f"{order_ref(o['id'])} {self.customer(o)} {money(amount_due(o))}" for o in rows))
+        return "\n\n".join(text)
+
+    async def send_proof_to_admins(self, order_id):
+        order = self.order(order_id)
+        proof = self.data / "proofs" / order["proof"]
+        text = f"CHECK YOUR BANK FOR {money(amount_due(order))}\n\n{self.order_text(order)}"
+        buttons = self.buttons(order)
+        for admin in self.admins:
+            common = {"chat_id": admin, "caption": text[:1000], "reply_markup": buttons}
+            picture = proof.read_bytes()
+            if not await self.call("sendPhoto", _photo=("photo", picture, proof.name), **common):
+                await self.call("sendDocument", _photo=("document", picture, proof.name), **common)
+
+    async def on_update(self, update):
+        if query := update.get("callback_query"):
+            await self.on_button(query)
+            return
+        message = update.get("message") or {}
+        sender = message.get("from") or {}
+        if not message.get("chat") or sender.get("is_bot"):
+            return  # never answer another bot, so two bots can't loop
+        chat, private = message["chat"]["id"], message["chat"].get("type") == "private"
+        words = (message.get("text") or "").split()
+        command = words[0].split("@")[0].lower() if words else ""
+        markup = None
+        if command == "/id":
+            text = f"Your Telegram ID is {chat}" if private else f"This chat's ID is {chat}"
+        elif command == "/summary" and sender.get("id") in self.admins and (private or chat in self.updates_chats):
+            text = self.summary()
+        elif not private:
+            return
+        elif command == "/invoice":
+            await self.on_invoice(chat, words[1] if len(words) > 1 else "")
+            return
+        elif command == "/history":
+            rows = self.db.execute("SELECT * FROM orders WHERE user_id=? AND status IN('deposit','review2','paid','done') "
+                                   "ORDER BY id DESC LIMIT 20", (chat,)).fetchall()
+            text = "Your past purchases:\n" + "\n".join(
+                f"{order_ref(o['id'])}: {money(o['total'])}, {STATUS_TEXT[o['status']]}" for o in rows
+            ) + "\n\nFor an invoice, send /invoice and the order number." if rows else "No past purchases yet."
+            markup = self.shop_button("View my orders")
+        else:
+            text, markup = self.config["welcome"], self.shop_button()
+            if self.support:
+                text += f"\n\nQuestions? Message @{self.support}"
+        await self.call("sendMessage", chat_id=chat, text=text, **({"reply_markup": markup} if markup else {}))
+
+    async def on_invoice(self, user_id, ref):
+        number = ref.upper().removeprefix("HB")
+        if ref and not (number.isascii() and number.isdigit() and len(number) < 12):
+            row = None
+        elif ref:
+            row = self.db.execute("SELECT id FROM orders WHERE user_id=? AND id=?", (user_id, int(number))).fetchone()
+        else:
+            row = self.db.execute("SELECT id FROM orders WHERE user_id=? ORDER BY id DESC", (user_id,)).fetchone()
+        if row:
+            await self.send_invoice(row["id"])
+        else:
+            await self.call("sendMessage", chat_id=user_id, text="I couldn't find that invoice." if ref
+                            else "You have no invoices yet.", reply_markup=self.shop_button())
+
+    async def on_button(self, query):
+        answer = "You can't do that."
+        if query["from"]["id"] in self.admins:
+            try:
+                _, action, order_id, seen = query.get("data", "").split(":")
+                order = self.move_order(int(order_id), action, seen)
+                answer = f"{order_ref(order['id'])}: {STATUS_TEXT[order['status']]}"
+            except ValueError:
+                answer = "Unknown button."
+            except Problem as err:
+                answer = err.message
+            message = query.get("message")
+            if message and query.get("data", "").startswith("o:"):
+                order = self.find_order((query["data"].split(":") + ["", ""])[2])
+                if order:
+                    await self.call("editMessageCaption", chat_id=message["chat"]["id"],
+                                    message_id=message["message_id"],
+                                    caption=f"{self.order_text(order)[:900]}\n\nStatus: {STATUS_TEXT[order['status']]}",
+                                    reply_markup=self.buttons(order))
+        await self.call("answerCallbackQuery", callback_query_id=query["id"], text=answer)
+
+    async def poll(self):
+        await self.call("setMyCommands", commands=[
+            {"command": "start", "description": "Open the shop"},
+            {"command": "invoice", "description": "Your latest invoice"},
+            {"command": "history", "description": "Your past purchases"}])
+        await self.call("setChatMenuButton", menu_button={
+            "type": "web_app", "text": "Shop", "web_app": {"url": self.url}})
+        offset = 0
+        while True:
+            updates = await self.call("getUpdates", offset=offset, timeout=50,
+                                      allowed_updates=["message", "callback_query"])
+            if updates is None:
+                await asyncio.sleep(3)
+                continue
+            for update in updates:
+                offset = update["update_id"] + 1
+                try:
+                    await self.on_update(update)
+                except Exception:
+                    log.exception("Could not handle an update")
+
+    # ---------- Orders ----------
+
+    def order(self, order_id):
+        row = self.db.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+        if not row:
+            raise Problem("Order not found.", 404)
+        return row
+
+    def find_order(self, text):
+        return self.order(int(text)) if text.isdigit() and self.db.execute(
+            "SELECT 1 FROM orders WHERE id=?", (int(text),)).fetchone() else None
+
+    def release(self, order, status):
+        """Close an unpaid order and put its items back on sale."""
+        self.db.execute("UPDATE orders SET status=? WHERE id=?", (status, order["id"]))
+        for item in json.loads(order["items"]):
+            self.db.execute("UPDATE products SET stock=stock+? WHERE id=?", (item["qty"], item["id"]))
+
+    def expire(self):
+        late = self.db.execute("SELECT * FROM orders WHERE status='unpaid' AND expires<=?",
+                               (int(time.time()),)).fetchall()
+        for order in late:
+            with self.db:
+                self.release(order, "expired")
+            self.post_update(order["id"])
+            self.later(self.tell(order["user_id"],
+                                 f"Order {order_ref(order['id'])} wasn't paid in time, so it was cancelled. "
+                                 "If you already paid, please message us with the order number."))
+
+    async def expire_loop(self):
+        while True:
+            try:
+                self.expire()
+            except Exception:
+                log.exception("Could not expire orders")
+            await asyncio.sleep(10)
+
+    def move_order(self, order_id, action, seen):
+        """Owner's decision. `seen` is the status the owner was looking at when they pressed the button."""
+        order = self.order(order_id)
+        old = order["status"]
+        new = TRANSITIONS.get(action, {}).get(old)
+        if not new or seen != old:
+            raise Problem(f"{order_ref(order_id)} has changed: {STATUS_TEXT[old]}. Nothing was done.", 409)
+        if old == "review" and new == "deposit" and order["deposit"] == order["total"]:
+            new = "paid"
+        items = json.loads(order["items"])
+        with self.db:
+            if new in ("rejected", "refused"):
+                self.release(order, new)
+            else:
+                self.db.execute("UPDATE orders SET status=? WHERE id=?", (new, order_id))
+            sold = 1 if old == "review" and new != "rejected" else -1 if new == "refused" else 0
+            for item in items if sold else []:
+                self.db.execute("UPDATE products SET sold=sold+? WHERE id=?", (sold * item["qty"], item["id"]))
+        ref, balance = order_ref(order_id), money(order["total"] - order["deposit"])
+        if old == "review2" and new == "deposit":
+            text = (f"We couldn't confirm the balance payment of {balance} for order {ref}. "
+                    "Your order and deposit are safe. Please check and upload the screenshot again, or message us.")
+        else:
+            text = {"deposit": f"Deposit received for order {ref}. Your items are reserved! The balance of {balance} "
+                               "is due before we send or hand over your order. You can pay it from the Orders tab.",
+                    "paid": f"Order {ref} is paid in full. Thank you! We'll update you when it's on the way or ready.",
+                    "rejected": f"We couldn't confirm the payment for order {ref}, so it was cancelled. Please message us if this is wrong.",
+                    "refused": f"Order {ref} was cancelled by the shop. Please message us about your deposit.",
+                    "done": f"Order {ref} has been sent or handed over. Enjoy!"}[new]
+        self.post_update(order_id)
+        if new in ("deposit", "paid") and action != "reject":
+            self.later(self.send_invoice(order_id))
+        self.later(self.tell(order["user_id"], text))
+        return self.order(order_id)
+
+    def place_order(self, user, body):
+        self.expire()
+        if not (self.paynow_id and self.paynow_name):
+            raise Problem("The shop isn't taking orders yet: payment details haven't been set up.", 503)
+        if self.db.execute("SELECT 1 FROM orders WHERE user_id=? AND status='unpaid'", (user["id"],)).fetchone():
+            raise Problem("You have an unpaid order. Pay or cancel it first.", 409)
+        method = next((d for d in self.config["delivery"] if d["id"] == body.get("delivery")), None)
+        if not method:
+            raise Problem("Choose how you want to get your order.")
+        details = self.clean_details(body.get("details"))
+        needed = ["name", "contact"] + (["address", "postal"] if method["needs_address"] else [])
+        if missing := [f for f in needed if not details[f]]:
+            raise Problem(f"Please fill in: {', '.join(missing)}.")
+        cart = body.get("items")
+        if not isinstance(cart, list) or not 1 <= len(cart) <= 50:
+            raise Problem("Your cart is empty.")
+        wanted = {}
+        for line in cart:
+            if not isinstance(line, dict):
+                raise Problem("Your cart isn't valid.")
+            product_id = whole(line.get("id"), "An item", 1, 10**9)
+            wanted[product_id] = wanted.get(product_id, 0) + whole(line.get("qty"), "A quantity", 1, 10000)
+        items, total = [], method["fee_cents"]
+        for product_id, qty in wanted.items():
+            p = self.db.execute("SELECT * FROM products WHERE id=? AND hidden=0", (product_id,)).fetchone()
+            if not p:
+                raise Problem("An item in your cart is no longer for sale. Please remove it.", 409)
+            if p["stock"] < qty:
+                raise Problem(f"Only {p['stock']} left of {p['name']}.", 409)
+            price = unit_price(p, qty)
+            items.append({"id": p["id"], "name": p["name"], "qty": qty, "cents": price})
+            total += price * qty
+        if body.get("expected_total") != total:
+            raise Problem("A price has changed. Please check the new total and try again.", 409)
+        percent = self.config["deposit_percent"]
+        deposit = (total * percent + 50) // 100 if 0 < percent < 100 else total
+        now = int(time.time())
+        with self.db:
+            for item in items:
+                self.db.execute("UPDATE products SET stock=stock-? WHERE id=?", (item["qty"], item["id"]))
+            order_id = self.db.execute(
+                "INSERT INTO orders(user_id,username,status,items,fee,total,deposit,delivery,details,created,expires)"
+                " VALUES(?,?,'unpaid',?,?,?,?,?,?,?,?)",
+                (user["id"], user.get("username", ""), json.dumps(items), method["fee_cents"], total, deposit,
+                 method["label"], json.dumps(details), now, now + self.config["hold_minutes"] * 60)).lastrowid
+            self.save_details(user["id"], details)
+        self.later(self.send_invoice(order_id))
+        self.post_update(order_id)
+        return order_id
+
+    def clean_details(self, raw):
+        raw = raw if isinstance(raw, dict) else {}
+        return {f: str(raw.get(f) or "").strip()[:size] for f, size in DETAIL_FIELDS.items()}
+
+    def save_details(self, user_id, details):
+        self.db.execute("INSERT INTO profiles VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET details=excluded.details",
+                        (user_id, json.dumps(details)))
+
+    # ---------- What the shop page sees ----------
+
+    def order_view(self, order, admin=False):
+        view = {k: order[k] for k in ("id", "status", "fee", "total", "deposit", "delivery", "created", "expires")}
+        view.update(ref=order_ref(order["id"]), items=json.loads(order["items"]),
+                    details=json.loads(order["details"]), due=amount_due(order), paid=paid_so_far(order))
+        if admin:
+            view.update(username=order["username"], user_id=order["user_id"],
+                        has_proof=bool(order["proof"]))
+        elif order["status"] in ("unpaid", "deposit"):
+            pay_ref = view["ref"] + ("B" if order["status"] == "deposit" else "")  # B marks the balance
+            code = segno.make(paynow_payload(self.paynow_id, self.paynow_name, amount_due(order), pay_ref), error="m")
+            view.update(pay_ref=pay_ref, qr=code.svg_data_uri(scale=6, border=3, light="#fff"),
+                        paynow_id=self.paynow_id, paynow_name=self.paynow_name)
+        return view
+
+    def state(self, user):
+        self.expire()
+        admin = user["id"] in self.admins
+        rows = self.db.execute("SELECT * FROM products WHERE hidden=0 OR (? AND hidden=1) ORDER BY id DESC", (admin,))
+        products = [{**dict(r), "tiers": json.loads(r["tiers"])} for r in rows]
+        profile = self.db.execute("SELECT details FROM profiles WHERE user_id=?", (user["id"],)).fetchone()
+        orders = self.db.execute("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 50", (user["id"],))
+        view = {"shop": {k: self.config[k] for k in ("name", "tagline", "delivery", "hold_minutes", "deposit_percent", "terms")},
+                "support": self.support, "now": int(time.time()), "admin": admin, "products": products,
+                "details": json.loads(profile[0]) if profile else {},
+                "orders": [self.order_view(o) for o in orders]}
+        if admin:
+            view["admin_orders"] = [self.order_view(o, True) for o in self.db.execute(
+                "SELECT * FROM orders WHERE status IN('review','review2','deposit','paid') "
+                "ORDER BY status IN('review','review2') DESC, status='paid' DESC, id")]
+        return view
+
+    def check_product(self, body):
+        name = str(body.get("name") or "").strip()[:120]
+        if not name:
+            raise Problem("Give the product a name.")
+        cents = whole(body.get("cents"), "The price", 1, 10**8)
+        raw = body.get("tiers") or []
+        if not isinstance(raw, list) or len(raw) > 10 or not all(isinstance(t, dict) for t in raw):
+            raise Problem("The bulk prices aren't valid.")
+        tiers = sorted(({"qty": whole(t.get("qty"), "A bulk quantity", 2, 10**6),
+                         "cents": whole(t.get("cents"), "A bulk price", 1, 10**8)} for t in raw),
+                       key=lambda t: t["qty"])
+        if any(t["cents"] >= cents for t in tiers):
+            raise Problem("Bulk prices must be lower than the normal price.")
+        change = whole(body.get("stock_change", 0), "The stock", -10**6, 10**6)
+        values = (name, str(body.get("descr") or "").strip()[:1500], cents, int(bool(body.get("preorder"))),
+                  str(body.get("eta") or "").strip()[:40], json.dumps(tiers), int(bool(body.get("hidden"))))
+        return values, change
+
+    def insert_product(self, body):
+        values, change = self.check_product(body)
+        return self.db.execute(
+            "INSERT INTO products(name,descr,cents,preorder,eta,tiers,hidden,stock) VALUES(?,?,?,?,?,?,?,?)",
+            values + (max(0, change),)).lastrowid
+
+    def save_product(self, body):
+        with self.db:
+            if not body.get("id"):
+                return self.insert_product(body)
+            product_id = whole(body["id"], "The product", 1, 10**9)
+            values, change = self.check_product(body)
+            done = self.db.execute(
+                "UPDATE products SET name=?,descr=?,cents=?,preorder=?,eta=?,tiers=?,hidden=?,"
+                "stock=MAX(0,stock+?) WHERE id=? AND hidden<2", values + (change, product_id))
+            if not done.rowcount:
+                raise Problem("Product not found.", 404)
+            return product_id
+
+    def add_products(self, items):
+        """Add a whole list, or nothing if any line is wrong."""
+        if not isinstance(items, list) or not 1 <= len(items) <= 300:
+            raise Problem("Paste between 1 and 300 products.")
+        with self.db:
+            for number, item in enumerate(items, 1):
+                try:
+                    self.insert_product(item if isinstance(item, dict) else {})
+                except Problem as err:
+                    raise Problem(f"Product {number}: {err.message} Nothing was added.")
+
+    def remove_products(self, product_id=None):
+        """Take one product, or every sold-out one, off the shop. hidden=2 keeps old orders intact."""
+        self.expire()
+        with self.db:
+            if product_id:
+                self.db.execute("UPDATE products SET hidden=2 WHERE id=?", (product_id,))
+                return
+            held = {i["id"] for o in self.db.execute("SELECT items FROM orders WHERE status IN('unpaid','review')")
+                    for i in json.loads(o["items"])}  # these may still come back on sale
+            for row in self.db.execute("SELECT id FROM products WHERE stock<1 AND hidden<2").fetchall():
+                if row["id"] not in held:
+                    self.db.execute("UPDATE products SET hidden=2 WHERE id=?", (row["id"],))
+
+
+# ---------- Web server ----------
+
+SHOP = web.AppKey("shop", Shop)
+routes = web.RouteTableDef()
+
+
+def signed_in(request, admin=False):
+    shop = request.app[SHOP]
+    user = check_init_data(request.headers.get("X-Init-Data", ""), shop.token)
+    if admin and user["id"] not in shop.admins:
+        raise Problem("Only the shop owner can do that.", 403)
+    return shop, user
+
+
+async def read_json(request):
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        raise Problem("That request wasn't valid.")
+    return body
+
+
+async def read_picture(request):
+    data = await request.read()
+    return data, image_type(data)
+
+
+@web.middleware
+async def errors(request, handler):
+    try:
+        response = await handler(request)
+    except Problem as err:
+        response = web.json_response({"error": err.message}, status=err.status)
+    except web.HTTPRequestEntityTooLarge:
+        response = web.json_response({"error": "That picture is too big (8 MB at most)."}, status=413)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    if request.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@routes.get("/")
+async def page(request):
+    return web.FileResponse(HERE / "shop.html", headers={"Cache-Control": "no-cache"})
+
+
+@routes.get("/health")
+async def health(request):
+    return web.Response(text="ok")
+
+
+@routes.get("/api/state")
+async def get_state(request):
+    shop, user = signed_in(request)
+    return web.json_response(shop.state(user))
+
+
+@routes.post("/api/details")
+async def post_details(request):
+    shop, user = signed_in(request)
+    body = await read_json(request)
+    with shop.db:
+        shop.save_details(user["id"], shop.clean_details(body))
+    return web.json_response(shop.state(user))
+
+
+@routes.post("/api/order")
+async def post_order(request):
+    shop, user = signed_in(request)
+    order_id = shop.place_order(user, await read_json(request))
+    return web.json_response({**shop.state(user), "order_id": order_id})
+
+
+def own_order(shop, user, request, allowed):
+    shop.expire()
+    order = shop.order(int(request.match_info["id"]))
+    if order["user_id"] != user["id"]:
+        raise Problem("Order not found.", 404)
+    if order["status"] not in allowed:
+        raise Problem(f"This order has changed: {STATUS_TEXT[order['status']]}. If you have paid, "
+                      "message us with the order number.", 409)
+    return order
+
+
+@routes.post(r"/api/order/{id:\d+}/cancel")
+async def post_cancel(request):
+    shop, user = signed_in(request)
+    order = own_order(shop, user, request, ("unpaid",))
+    with shop.db:
+        shop.release(order, "cancelled")
+    shop.post_update(order["id"])
+    return web.json_response(shop.state(user))
+
+
+@routes.post(r"/api/order/{id:\d+}/proof")
+async def post_proof(request):
+    shop, user = signed_in(request)
+    before = own_order(shop, user, request, ("unpaid", "deposit"))
+    data, kind = await read_picture(request)
+    order = own_order(shop, user, request, (before["status"],))  # the upload took time, so check again
+    name = f"{order['id']}-{secrets.token_hex(8)}.{kind}"
+    (shop.data / "proofs" / name).write_bytes(data)
+    with shop.db:
+        shop.db.execute("UPDATE orders SET status=?, proof=? WHERE id=?",
+                        ("review2" if order["status"] == "deposit" else "review", name, order["id"]))
+    shop.later(shop.send_proof_to_admins(order["id"]))
+    shop.post_update(order["id"])
+    return web.json_response(shop.state(user))
+
+
+@routes.post("/api/admin/product")
+async def post_product(request):
+    shop, user = signed_in(request, admin=True)
+    product_id = shop.save_product(await read_json(request))
+    return web.json_response({**shop.state(user), "product_id": product_id})
+
+
+@routes.post("/api/admin/products")
+async def post_products(request):
+    shop, user = signed_in(request, admin=True)
+    shop.add_products((await read_json(request)).get("items"))
+    return web.json_response(shop.state(user))
+
+
+@routes.post("/api/admin/remove-sold-out")
+async def post_remove_sold_out(request):
+    shop, user = signed_in(request, admin=True)
+    shop.remove_products()
+    return web.json_response(shop.state(user))
+
+
+@routes.post(r"/api/admin/product/{id:\d+}/remove")
+async def post_remove(request):
+    shop, user = signed_in(request, admin=True)
+    shop.remove_products(int(request.match_info["id"]))
+    return web.json_response(shop.state(user))
+
+
+@routes.post(r"/api/admin/product/{id:\d+}/photo")
+async def post_photo(request):
+    shop, user = signed_in(request, admin=True)
+    data, kind = await read_picture(request)
+    row = shop.db.execute("SELECT photo FROM products WHERE id=?", (int(request.match_info["id"]),)).fetchone()
+    if not row:
+        raise Problem("Product not found.", 404)
+    name = f"{secrets.token_hex(12)}.{kind}"
+    (shop.data / "photos" / name).write_bytes(data)
+    with shop.db:
+        shop.db.execute("UPDATE products SET photo=? WHERE id=?", (name, int(request.match_info["id"])))
+    if row["photo"]:
+        (shop.data / "photos" / row["photo"]).unlink(missing_ok=True)
+    return web.json_response(shop.state(user))
+
+
+@routes.post(r"/api/admin/order/{id:\d+}/{action}")
+async def post_move(request):
+    shop, user = signed_in(request, admin=True)
+    body = await read_json(request)
+    shop.move_order(int(request.match_info["id"]), request.match_info["action"], body.get("seen"))
+    return web.json_response(shop.state(user))
+
+
+@routes.get(r"/api/admin/order/{id:\d+}/proof")
+async def get_proof(request):
+    shop, _ = signed_in(request, admin=True)
+    order = shop.order(int(request.match_info["id"]))
+    if not order["proof"]:
+        raise Problem("No screenshot on this order.", 404)
+    return web.FileResponse(shop.data / "proofs" / order["proof"])
+
+
+async def lifespan(app):
+    shop = app[SHOP]
+    shop.http = aiohttp.ClientSession()
+    jobs = [asyncio.create_task(shop.poll()), asyncio.create_task(shop.expire_loop())]
+    yield
+    for job in jobs:
+        job.cancel()
+    await asyncio.gather(*jobs, *shop.background, return_exceptions=True)
+    await shop.http.close()
+    shop.db.close()
+
+
+def make_app(env=os.environ):
+    app = web.Application(middlewares=[errors], client_max_size=MAX_UPLOAD)
+    app[SHOP] = Shop(env)
+    app.add_routes(routes)
+    app.router.add_static("/photos/", app[SHOP].data / "photos")
+    app.cleanup_ctx.append(lifespan)
+    return app
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if absent := [k for k in ("BOT_TOKEN", "PUBLIC_URL") if not os.environ.get(k)]:
+        raise SystemExit(f"Missing settings: {', '.join(absent)}. See README.md.")
+    web.run_app(make_app(), port=int(os.environ.get("PORT", "8080")), access_log=None)
