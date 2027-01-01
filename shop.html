@@ -181,7 +181,7 @@ const views = {
       ${S.shop.delivery.map(d => `<label class="pick"><input type="radio" name="delivery" value="${esc(d.id)}" ${d.id === delivery ? 'checked' : ''}><span class="grow" style="color:inherit;font-size:16px;margin:0">${esc(d.label)}</span>${d.fee_cents ? money(d.fee_cents) : 'Free'}</label>`).join('')}</fieldset>
     <div class="box">${fields(m.needs_address, draft)}</div>
     <div class="box"><div class="row between"><b>Total</b><span class="price" style="padding:0;margin:0">${money(subtotal() + m.fee_cents)}</span></div>
-    ${split(subtotal() + m.fee_cents)}<span class="soft">You'll have ${S.shop.hold_minutes} minutes to pay ${deposit(subtotal() + m.fee_cents) < subtotal() + m.fee_cents ? 'the deposit' : ''} by PayNow.</span></div>
+    ${split(subtotal() + m.fee_cents)}<span class="soft">You'll have ${S.shop.hold_minutes} minutes to pay ${deposit(subtotal() + m.fee_cents) < subtotal() + m.fee_cents ? 'the deposit' : ''} by PayNow.${deposit(subtotal() + m.fee_cents) < subtotal() + m.fee_cents ? ' The deposit is non-refundable if you cancel.' : ''}</span></div>
     <button class="btn" ${short || open ? 'disabled' : ''}>Place order</button></form>
     <p style="margin-top:12px"><button class="chip" data-go="terms">Read the shop terms</button></p>`;
   },
