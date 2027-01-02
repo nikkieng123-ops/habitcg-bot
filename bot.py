@@ -20,6 +20,8 @@ import aiohttp
 import segno
 from aiohttp import web
 
+from meetup import Meetups
+
 log = logging.getLogger("shop")
 HERE = Path(__file__).parent
 MAX_UPLOAD = 8 * 1024 * 1024
@@ -258,6 +260,8 @@ class Shop:
         self.background = set()
         self.pending = {}  # lists of orders waiting for the owner to tap Save
         self.refusal = ""
+        self.meetups = Meetups(self.token, self.api, self.admins, self.data, self.in_language, self.open_orders,
+                               self.setting, self.save_setting)
         if not self.db.execute("SELECT 1 FROM products").fetchone():
             self.add_samples()
 
@@ -284,12 +288,23 @@ class Shop:
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO langs VALUES(?,?)", (user_id, lang))
 
-    async def call(self, method, _photo=None, **params):
-        if method == "sendMessage" and "parse_mode" not in params and (lang := self.lang(params["chat_id"])) != "en":
-            params["text"] = "\n".join(translate(line, lang) for line in params["text"].split("\n"))
-            for row in params.get("reply_markup", {}).get("inline_keyboard", []):
+    def in_language(self, chat, text, markup):
+        """A message and its buttons in the language this person chose."""
+        if (lang := self.lang(chat)) != "en":
+            text = "\n".join(translate(line, lang) for line in text.split("\n"))
+            for row in (markup or {}).get("inline_keyboard", []):
                 for button in row:
                     button["text"] = translate(button["text"], lang)
+        return text, markup
+
+    def open_orders(self, user_id):
+        """Order numbers this customer could be picking up, newest first."""
+        return [order_ref(row["id"]) for row in self.db.execute(
+            "SELECT id FROM orders WHERE user_id=? AND status IN('deposit','review2','paid') ORDER BY id DESC LIMIT 5", (user_id,))]
+
+    async def call(self, method, _photo=None, **params):
+        if method in ("sendMessage", "editMessageText") and "parse_mode" not in params:
+            params["text"], _ = self.in_language(params["chat_id"], params["text"], params.get("reply_markup"))
         try:
             if _photo:
                 form = aiohttp.FormData()
@@ -325,20 +340,23 @@ class Shop:
     def shop_button(self, text="🛍 Open the shop", view=""):
         return {"inline_keyboard": [[self.page_button(text, view)]]}
 
-    def menu(self):
+    def menu(self, admin=False):
         return {"inline_keyboard": [
             [self.page_button("🛍 Open the shop")],
             [self.page_button("🛒 Cart", "cart"), self.page_button("💳 Pay now", "pay")],
             [self.page_button("🏠 Address", "profile"), {"text": "📜 History", "callback_data": "m:history"}],
             [{"text": "🧾 My invoice", "callback_data": "m:invoice"}, self.page_button("📋 Shop terms", "terms")],
-            [{"text": "🌐 Language / 언어 / ภาษา", "callback_data": "m:lang"}]]}
+            [{"text": "📅 Book a meetup", "callback_data": "u:book"}, {"text": "🗂 My meetups", "callback_data": "u:mine"}],
+            [{"text": "🌐 Language / 언어 / ภาษา", "callback_data": "m:lang"}],
+            *([[{"text": "🛠 Meetup admin", "callback_data": "a:menu"}]] if admin else [])]}
 
-    def welcome(self):
+    def welcome(self, user_id):
         text = self.config["welcome"] + ("\n\n/cart: See your cart\n/invoice: Get your latest invoice\n/address: Your delivery address"
-                                         "\n/history: Your past purchases\n/language: Change language")
+                                         "\n/history: Your past purchases\n/book: Book a meetup"
+                                         "\n/mybookings: Your meetups\n/language: Change language")
         if self.config["support"]:
             text += f"\n\nQuestions? Message @{self.config['support']}"
-        return text, self.menu()
+        return text, self.menu(user_id in self.admins)
 
     @staticmethod
     def lang_menu():
@@ -437,6 +455,8 @@ class Shop:
                 await self.call("sendDocument", _photo=("document", picture, proof.name), **common)
 
     async def on_update(self, update):
+        if await self.meetups.take(update):
+            return
         if query := update.get("callback_query"):
             await self.on_button(query)
             return
@@ -477,7 +497,7 @@ class Shop:
         elif command == "/address":
             text, markup = self.address_text(chat), self.shop_button("🏠 Change my address", "profile")
         else:
-            text, markup = self.welcome()
+            text, markup = self.welcome(chat)
         await self.call("sendMessage", chat_id=chat, text=text, **({"reply_markup": markup} if markup else {}))
 
     def address_text(self, user_id):
@@ -515,18 +535,25 @@ class Shop:
             user_id = query["from"]["id"]
             await (self.on_history(user_id) if query["data"] == "m:history" else self.on_invoice(user_id, ""))
             return
+        if query.get("data") == "u:menu":  # "Main menu" on a meetup message turns that message into the shop's menu
+            await self.call("answerCallbackQuery", callback_query_id=query["id"])
+            text, markup = self.welcome(query["from"]["id"])
+            if query.get("message"):
+                await self.call("editMessageText", chat_id=query["message"]["chat"]["id"], message_id=query["message"]["message_id"],
+                                text=text, reply_markup=markup)
+            return
         if query.get("data") == "m:lang" or query.get("data", "").startswith("l:"):
             user_id, lang = query["from"]["id"], query["data"][2:]
             await self.call("answerCallbackQuery", callback_query_id=query["id"])
             if lang in LANGS:
                 self.set_lang(user_id, lang)
-                text, markup = self.welcome()
+                text, markup = self.welcome(user_id)
             else:
                 text, markup = "🌐 Language / 언어 / ภาษา / Ngôn ngữ / Bahasa", self.lang_menu()
             await self.call("sendMessage", chat_id=user_id, text=text, reply_markup=markup)
             return
         answer = "You can't do that."
-        if query["from"]["id"] in self.admins and query.get("data", "").startswith("a:"):
+        if query["from"]["id"] in self.admins and query.get("data", "").startswith("add:"):
             _, key, pay = query["data"].split(":")
             orders = self.pending.pop(key, None)
             answer = ("Not saved." if pay == "no" else self.add_orders(orders, pay)) if orders else "Already used. Send the list again if needed."
@@ -556,7 +583,8 @@ class Shop:
 
     async def poll(self):
         commands = {"start": "Open the shop", "cart": "See your cart", "invoice": "Your latest invoice",
-                    "address": "Your delivery address", "history": "Your past purchases", "language": "Change language"}
+                    "address": "Your delivery address", "history": "Your past purchases", "book": "Book a meetup",
+                    "mybookings": "Your meetups", "language": "Change language"}
         for lang in LANGS:
             await self.call("setMyCommands", commands=[
                 {"command": k, "description": v if lang == "en" else translate(v, lang)} for k, v in commands.items()],
@@ -657,7 +685,7 @@ class Shop:
         else:
             text += "\n\nWhat have they paid so far? Tap one to save."
             choices = [("💰 Deposit paid", "deposit"), ("✅ Paid in full", "paid"), ("⏳ Not paid yet", "unpaid")]
-        return text, {"inline_keyboard": [[{"text": label, "callback_data": f"a:{key}:{pay}"}] for label, pay in [*choices, ("✖️ Don't save", "no")]]}
+        return text, {"inline_keyboard": [[{"text": label, "callback_data": f"add:{key}:{pay}"}] for label, pay in [*choices, ("✖️ Don't save", "no")]]}
 
     def add_orders(self, orders, usual):
         percent, now = self.config["deposit_percent"], int(time.time())
@@ -1283,11 +1311,13 @@ async def lifespan(app):
     shop = app[SHOP]
     shop.http = aiohttp.ClientSession()
     jobs = [asyncio.create_task(shop.poll()), asyncio.create_task(shop.expire_loop()),
-            asyncio.create_task(shop.track_loop()), asyncio.create_task(shop.list_loop())]
+            asyncio.create_task(shop.track_loop()), asyncio.create_task(shop.list_loop()),
+            asyncio.create_task(shop.meetups.loop())]
     yield
     for job in jobs:
         job.cancel()
     await asyncio.gather(*jobs, *shop.background, return_exceptions=True)
+    await shop.meetups.stop()
     await shop.http.close()
     shop.db.close()
 

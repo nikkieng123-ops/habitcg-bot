@@ -1,2 +1,5 @@
 aiohttp>=3.10,<4
 segno>=1.6,<2
+python-telegram-bot==22.8
+SQLAlchemy==2.1.10
+tzdata

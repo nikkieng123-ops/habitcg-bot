@@ -37,9 +37,27 @@ The shop refuses orders until both PayNow settings are filled in.
 - **Approve** confirms the deposit and reserves the items. **Reject** cancels the order and puts the stock back.
 - **Balance:** the customer pays it from their Orders tab and uploads another screenshot for you to approve. If they pay in cash, open the order in Manage and tap **Balance received**. Only then can you mark it sent. Rejecting a balance screenshot keeps the order open.
 - **Products:** in the Manage tab, add one, paste a whole list with **Add a list**, edit or remove them. **Remove all sold out** clears everything at zero stock, except items held in an open order.
+- **Tabs:** pick a tab on each product, or type a new name to make one. A tab shows once a product uses it. **Add a list** puts the whole list under one tab.
+- **Shop notice:** the message at the top of the shop. Edit it in the Manage tab.
 - **Invoices:** sent to the customer when they order and again when you approve payment. They can also send `/invoice` or `/history`, or look in the Orders tab.
 - **Who has paid and what you owe:** send `/summary` to the bot.
 - **Delivery options, terms, welcome message and payment time limit:** edit `shop.json`, then restart. If you change the time limit or the deposit, update the terms too. `deposit_percent` is 20; use 0 to take full payment. Changes affect new orders only.
+
+## Meetup bookings
+
+Customers tap **Book a meetup** or send `/book`, pick a slot and wait for your approval. Each slot is a group meetup with a limited number of places. They get reminders 24 hours and 1 hour before.
+
+- Send `/admin`, or tap **Meetup admin** in the bot's menu, for everything you can change.
+- **First:** open **Weekly schedule** and add your hours, like `12:00-18:00 @ Tampines East cap 5`. Until then customers see that there are no open slots.
+- Shortcuts: `/agenda`, `/agenda tomorrow`, `/pending`, `/export`, `/block @username`, `/unblock @username`.
+- Each morning at 9am Singapore time you get that day's agenda, if there are slots, bookings or requests waiting.
+- Blocking a day stops new bookings but doesn't cancel existing ones. Use **Broadcast to a slot** to tell those people.
+- Bookings are in `meetup.db` on the `/data` disk, next to the shop's own data.
+
+## Orders taken outside the bot, and the order list
+
+- `/add` followed by your list adds them. Send `/add` on its own to see the format.
+- `/list` shows who bought what. It also comes by itself at 12am Singapore time.
 
 ## Order updates for another bot
 
