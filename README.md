@@ -51,6 +51,7 @@ Customers tap **Book a meetup** or send `/book`, pick a slot and wait for your a
 - **First:** open **Weekly schedule** and add your hours, like `12:00-18:00 @ Tampines East cap 5`. Until then customers see that there are no open slots.
 - Shortcuts: `/agenda`, `/agenda tomorrow`, `/pending`, `/export`, `/block @username`, `/unblock @username`.
 - Each morning at 9am Singapore time you get that day's agenda, if there are slots, bookings or requests waiting.
+- **Cancel or reschedule an approved booking:** open the agenda for that day and tap it. You can just cancel, or cancel and ask the customer to pick a new time, with or without a reason.
 - Blocking a day stops new bookings but doesn't cancel existing ones. Use **Broadcast to a slot** to tell those people.
 - Bookings are in `meetup.db` on the `/data` disk, next to the shop's own data.
 

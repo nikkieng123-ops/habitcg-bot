@@ -311,6 +311,16 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         context.user_data["flow"] = {"mode": "new", "purpose": purpose}
         context.user_data.pop("await", None)
         await show_dates(update, context)
+    elif action == "again":  # the shop cancelled this booking and asked for a new time
+        b = svc.get_booking(int(parts[2]))
+        if not b or b.user_id != uid:
+            return
+        if svc.is_blocked(uid):
+            await _send(update, BLOCKED_MSG, back_menu(), True)
+            return
+        _clear_flow(context)
+        context.user_data["flow"] = {"mode": "new", "purpose": b.purpose, "name": b.name, "reference": b.reference, "note": b.note}
+        await show_dates(update, context, edit=False)
     elif action == "dates":
         await show_dates(update, context)
     elif action == "day":
@@ -336,6 +346,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 flow["name"] = old.name
                 flow["reference"] = old.reference
                 flow["note"] = old.note
+            await _send(update, confirm_text(svc, flow), confirm_kb(), True)
+        elif flow.get("name"):  # details kept from the booking that the shop cancelled
             await _send(update, confirm_text(svc, flow), confirm_kb(), True)
         else:
             await q.edit_message_text(

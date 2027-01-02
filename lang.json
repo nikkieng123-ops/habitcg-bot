@@ -287,5 +287,8 @@
 "• Use <b>My bookings</b> to cancel or reschedule.": ["• <b>내 예약</b>에서 취소하거나 변경할 수 있습니다.", "• ใช้ <b>การจองของฉัน</b> เพื่อยกเลิกหรือเลื่อนนัด", "• Dùng <b>Lịch đặt của tôi</b> để hủy hoặc đổi lịch.", "• Gunakan <b>Jadwal saya</b> untuk membatalkan atau mengubah jadwal."],
 "• We'll remind you 24 hours and 1 hour before a confirmed meetup.": ["• 확정된 예약은 24시간 전과 1시간 전에 알려 드립니다.", "• เราจะเตือนล่วงหน้า 24 ชั่วโมงและ 1 ชั่วโมงก่อนนัดที่ยืนยันแล้ว", "• Chúng tôi sẽ nhắc bạn trước 24 giờ và 1 giờ với lịch đã xác nhận.", "• Kami akan mengingatkan 24 jam dan 1 jam sebelum ketemuan yang terkonfirmasi."],
 "All times are Singapore time (SGT).": ["모든 시간은 싱가포르 시간(SGT)입니다.", "เวลาทั้งหมดเป็นเวลาสิงคโปร์ (SGT)", "Tất cả thời gian theo giờ Singapore (SGT).", "Semua waktu adalah waktu Singapura (SGT)."],
+"🚫 <b>Sorry, we had to cancel your meetup.</b>": ["🚫 <b>죄송합니다. 만남 예약을 취소하게 되었습니다.</b>", "🚫 <b>ขออภัย เราจำเป็นต้องยกเลิกนัดของคุณ</b>", "🚫 <b>Rất tiếc, chúng tôi phải hủy lịch gặp của bạn.</b>", "🚫 <b>Maaf, kami terpaksa membatalkan jadwal ketemuan Anda.</b>"],
+"Please pick a new time that suits you.": ["편한 시간을 새로 선택해 주세요.", "กรุณาเลือกเวลาใหม่ที่คุณสะดวก", "Vui lòng chọn thời gian mới phù hợp với bạn.", "Silakan pilih waktu baru yang cocok untuk Anda."],
+"📅 Pick a new time": ["📅 새 시간 선택", "📅 เลือกเวลาใหม่", "📅 Chọn giờ mới", "📅 Pilih waktu baru"],
 "Use the menu below, or send /start.": ["아래 메뉴를 사용하거나 /start를 보내 주세요.", "ใช้เมนูด้านล่าง หรือส่ง /start", "Dùng menu bên dưới, hoặc gửi /start.", "Gunakan menu di bawah, atau kirim /start."]
 }

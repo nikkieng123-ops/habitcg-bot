@@ -129,13 +129,15 @@ async def notify_admins_cancel(context, cancelled: list[Booking], by_admin: bool
             log.warning("Could not notify admin %s", admin_id)
 
 
-async def _tell_user(context, user_id: int, text: str, kb: Kbd | None = None) -> None:
+async def _tell_user(context, user_id: int, text: str, kb: Kbd | None = None) -> bool:
     try:
         await context.bot.send_message(user_id, text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return True
     except Forbidden:
         log.info("User %s blocked the bot", user_id)
     except TelegramError:
         log.exception("Could not message user %s", user_id)
+    return False
 
 
 # ---------------- menus ----------------
@@ -204,8 +206,11 @@ def _agenda_text(svc: Service, day: date, with_ids: bool = True) -> str:
     return "\n".join(lines).strip()
 
 
-def _agenda_kb(day: date) -> Kbd:
+def _agenda_kb(svc: Service, day: date, today: date) -> Kbd:
+    """Day buttons, after one button per approved booking that can still be cancelled."""
+    people = [b for b in svc.bookings_for_day(day, ("approved",)) if day >= today]
     return Kbd([
+        *[[Btn(f"🚫 Cancel / reschedule #{b.id} {b.name[:20]}", callback_data=f"a:cx:{b.id}")] for b in people[:60]],
         [Btn("◀️ Prev day", callback_data=f"a:ag:{(day - timedelta(days=1)).isoformat()}"),
          Btn("Next day ▶️", callback_data=f"a:ag:{(day + timedelta(days=1)).isoformat()}")],
         [Btn("Today", callback_data="a:ag:today"), Btn("Tomorrow", callback_data="a:ag:tomorrow"),
@@ -292,7 +297,7 @@ def _blocks_view(svc: Service, today: date) -> tuple[str, Kbd]:
         lines.append(f"⛔ {fmt_day(o.day)} · {what}")
         rows.append([Btn(f"Unblock {fmt_day(o.day)} {what}", callback_data=f"a:unblock:{o.id}")])
     lines += ["", "Blocking stops new bookings. People already booked are not cancelled automatically; "
-                  "use Broadcast to tell them."]
+                  "cancel them from the Agenda, or use Broadcast to tell them."]
     rows.append([Btn("⛔ Block a whole day", callback_data="a:blockday"),
                  Btn("⛔ Block one slot", callback_data="a:blockslot")])
     rows.append(back_admin())
@@ -382,7 +387,7 @@ async def cmd_agenda(update: Update, context) -> None:
             await update.effective_message.reply_text(str(exc))
             return
     await update.effective_message.reply_text(_agenda_text(_svc(context), day), parse_mode=ParseMode.HTML,
-                                              reply_markup=_agenda_kb(day))
+                                              reply_markup=_agenda_kb(_svc(context), day, today))
 
 
 async def cmd_pending(update: Update, context) -> None:
@@ -486,7 +491,8 @@ async def _do_approve(update: Update, context, bid: int) -> None:
             await update.callback_query.edit_message_reply_markup(None)
         except TelegramError:
             pass
-    await context.bot.send_message(update.effective_chat.id, f"✅ Approved booking #{b.id}.")
+    await context.bot.send_message(update.effective_chat.id, f"✅ Approved booking #{b.id}.",
+                                   reply_markup=Kbd([[Btn("🚫 Cancel / reschedule", callback_data=f"a:cx:{b.id}")]]))
 
 
 async def _finish_reject(context, chat_send, bid: int, reason: str | None, admin_name: str) -> None:
@@ -507,6 +513,28 @@ async def _finish_reject(context, chat_send, bid: int, reason: str | None, admin
     await _tell_user(context, b.user_id, text)
     await _update_admin_messages(context, b, f"❌ Rejected by {admin_name}" + (f": {reason}" if reason else ""))
     await chat_send(f"❌ Rejected booking #{b.id}.")
+
+
+# ---------------- cancel an approved booking ----------------
+
+async def _finish_cancel(context, chat_send, admin_id: int, bid: int, rebook: bool, reason: str | None) -> None:
+    svc = _svc(context)
+    b = svc.get_booking(bid)
+    if not b or b.status != "approved":
+        await chat_send(f"Booking #{bid} is already {b.status if b else 'gone'}. Nothing was changed.")
+        return
+    cancelled = svc.cancel(bid, _now(context))
+    text = f"🚫 <b>Sorry, we had to cancel your meetup.</b>\n\n🗓 {booking_when(svc, b)}"
+    if reason:
+        text += f"\nReason: {e(reason)}"
+    text += "\n\n" + ("Please pick a new time that suits you." if rebook else "You can book another slot with /book.")
+    told = await _tell_user(context, b.user_id, text,
+                            Kbd([[Btn("📅 Pick a new time", callback_data=f"u:again:{bid}")]]) if rebook else None)
+    context.bot_data["_acting_admin"] = admin_id
+    await notify_admins_cancel(context, cancelled, by_admin=True)
+    await chat_send(f"🚫 Cancelled booking #{bid}. " + (
+        "I couldn't message the customer, so please contact them yourself." if not told else
+        "The customer was asked to pick a new time. Their choice comes to you for approval." if rebook else "The customer was told."))
 
 
 # ---------------- callback router ----------------
@@ -548,6 +576,26 @@ async def on_callback(update: Update, context) -> None:
         bid = int(parts[2])
         await _finish_reject(context, lambda t: context.bot.send_message(update.effective_chat.id, t), bid, None,
                              update.effective_user.first_name or "admin")
+    elif a in ("cx", "cxw"):
+        bid = int(parts[2])
+        b = svc.get_booking(bid)
+        if not b or b.status != "approved":
+            await _show(update, f"Booking #{bid} is already {b.status if b else 'gone'}.", Kbd([back_admin()]))
+            return
+        back = [Btn("⬅️ Keep this booking", callback_data=f"a:ag:{b.day.isoformat()}")]
+        if a == "cx":
+            context.user_data.pop("admin_await", None)
+            await _show(update, admin_booking_details(svc, b, "Cancel this booking?"), Kbd([
+                [Btn("🔁 Cancel and ask for a new time", callback_data=f"a:cxw:{bid}:1")],
+                [Btn("🚫 Just cancel", callback_data=f"a:cxw:{bid}:0")], back]))
+        else:
+            context.user_data["admin_await"] = {"kind": "cancel_reason", "bid": bid, "rebook": parts[3] == "1"}
+            await _show(update, f"Type a reason for {user_link(b)}, and booking #{bid} will be cancelled. Or cancel without one.", Kbd([
+                [Btn("🚫 Cancel without a reason", callback_data=f"a:cxgo:{bid}:{parts[3]}")], back]))
+    elif a == "cxgo":
+        context.user_data.pop("admin_await", None)
+        await _finish_cancel(context, lambda t: _show(update, t, Kbd([back_admin()])), update.effective_user.id,
+                             int(parts[2]), parts[3] == "1", None)
     elif a == "agenda":
         await _show(update, "Which day?", Kbd([[Btn("Today", callback_data="a:ag:today"),
                                                 Btn("Tomorrow", callback_data="a:ag:tomorrow")],
@@ -555,8 +603,9 @@ async def on_callback(update: Update, context) -> None:
                                                back_admin()]))
     elif a == "ag":
         v = parts[2]
+        context.user_data.pop("admin_await", None)
         day = today if v == "today" else today + timedelta(days=1) if v == "tomorrow" else date.fromisoformat(v)
-        await _show(update, _agenda_text(svc, day), _agenda_kb(day))
+        await _show(update, _agenda_text(svc, day), _agenda_kb(svc, day, today))
     elif a == "agpick":
         context.user_data["admin_await"] = {"kind": "agenda_date"}
         await _show(update, "Pick a date, or type one like 2027-01-18:", _pick_days_kb(today, "a:ag"))
@@ -767,10 +816,13 @@ async def on_admin_text(update: Update, context) -> None:
             context.user_data.pop("admin_await", None)
             await _finish_reject(context, msg.reply_text, state["bid"], text[:500] or None,
                                  update.effective_user.first_name or "admin")
+        elif kind == "cancel_reason":
+            context.user_data.pop("admin_await", None)
+            await _finish_cancel(context, msg.reply_text, update.effective_user.id, state["bid"], state["rebook"], text[:500] or None)
         elif kind == "agenda_date":
             day = parse_day(text, today)
             context.user_data.pop("admin_await", None)
-            await msg.reply_text(_agenda_text(svc, day), parse_mode=ParseMode.HTML, reply_markup=_agenda_kb(day))
+            await msg.reply_text(_agenda_text(svc, day), parse_mode=ParseMode.HTML, reply_markup=_agenda_kb(_svc(context), day, today))
         elif kind == "block_day":
             day = parse_day(text, today)
             svc.block(day)
