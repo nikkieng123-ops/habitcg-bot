@@ -5,6 +5,7 @@ Settings come from environment variables (see README.md) and shop.json.
 import asyncio
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
@@ -372,6 +373,10 @@ class Shop:
             text = f"Your Telegram ID is {chat}" if private else f"This chat's ID is {chat}"
         elif command == "/summary" and sender.get("id") in self.admins and (private or chat in self.updates_chats):
             text = self.summary()
+        elif command == "/list" and sender.get("id") in self.admins and (private or str(chat) == self.setting("track_chat")):
+            if not await self.send_list(chat):
+                await self.call("sendMessage", chat_id=chat, text="No open orders right now.")
+            return
         elif command == "/track" and sender.get("id") in self.admins:
             text = await self.on_track(message["chat"], private, words[1:] == ["off"])
         elif not private:
@@ -510,6 +515,61 @@ class Shop:
             except Exception:
                 log.exception("Could not update the tracking group")
             await asyncio.sleep(2)
+
+    def order_list(self):
+        """Who bought what: every confirmed or just paid order that hasn't been sent, by product and price."""
+        products = {}
+        for order in self.db.execute("SELECT * FROM orders WHERE status IN('review','deposit','review2','paid') ORDER BY id"):
+            who = "@" + order["username"] if order["username"] else json.loads(order["details"])["name"]
+            icon = TRACK_ICONS[order["status"]]
+            for item in json.loads(order["items"]):
+                name = self.db.execute("SELECT name FROM products WHERE id=?", (item["id"],)).fetchone()["name"]
+                buyers = products.setdefault((item["id"], name), {}).setdefault(item["cents"], {})
+                key = (order["user_id"], who, icon)
+                buyers[key] = buyers.get(key, 0) + item["qty"]
+        blocks = []
+        for (_, name), prices in sorted(products.items()):
+            total = sum(sum(buyers.values()) for buyers in prices.values())
+            lines = [f"📦 <b>{html.escape(name)}</b>", f"Total: {total}"]
+            for cents, buyers in sorted(prices.items()):
+                lines += ["", f"<b>{money(cents)} each</b> ({sum(buyers.values())})"]
+                lines += [f"{qty}x {html.escape(who)} {icon}" for (_, who, icon), qty in buyers.items()]
+            blocks.append("\n".join(lines))
+        return blocks
+
+    async def send_list(self, chat):
+        """Send the list, split where Telegram's 4,096 character limit needs it. False if there was nothing to send."""
+        blocks = self.order_list()
+        if not blocks:
+            return False
+        now = time.gmtime(time.time() + 8 * 3600)  # Singapore time
+        text = "\n\n➖➖➖➖➖➖\n\n".join([f"📋 <b>ORDER LIST</b>\n{time.strftime('%d %b %Y, %I:%M %p', now)}", *blocks,
+                                      "✅ paid in full  💰 deposit paid  🔎 checking payment"])
+        parts = [""]
+        for line in text.split("\n"):
+            if len(parts[-1]) + len(line) > 3500:
+                parts.append("")
+            parts[-1] += line + "\n"
+        for part in parts:
+            if not await self.call("sendMessage", chat_id=chat, text=part, parse_mode="HTML"):
+                raise RuntimeError("the order list could not be sent")
+            await asyncio.sleep(1)
+        return True
+
+    async def list_loop(self):
+        """Send the list once a day at 12am Singapore time, or as soon as the bot is back if it was down then."""
+        while True:
+            try:
+                today = str(int(time.time() + 8 * 3600) // 86400)
+                if self.setting("list_day") != today:
+                    if self.setting("list_day"):  # empty only on the very first run
+                        for chat in [int(self.setting("track_chat"))] if self.setting("track_chat") else self.admins:
+                            await self.send_list(chat)
+                    self.save_setting("list_day", today)
+            except Exception as err:
+                log.warning("Nightly list: %s", err)
+                await asyncio.sleep(60)
+            await asyncio.sleep(10)
 
     async def track(self, chat, order):
         for item in json.loads(order["items"]):
@@ -1049,7 +1109,7 @@ async def lifespan(app):
     shop = app[SHOP]
     shop.http = aiohttp.ClientSession()
     jobs = [asyncio.create_task(shop.poll()), asyncio.create_task(shop.expire_loop()),
-            asyncio.create_task(shop.track_loop())]
+            asyncio.create_task(shop.track_loop()), asyncio.create_task(shop.list_loop())]
     yield
     for job in jobs:
         job.cancel()
