@@ -252,9 +252,10 @@ class Shop:
         self.db.executescript(SCHEMA)
         if "category" not in {row["name"] for row in self.db.execute("PRAGMA table_info(products)")}:
             self.db.execute("ALTER TABLE products ADD COLUMN category TEXT NOT NULL DEFAULT ''")  # older shops
-        for table, column in (("products", "topic INTEGER NOT NULL DEFAULT 0"), ("orders", "tracked TEXT NOT NULL DEFAULT ''")):
+        for table, column in (("products", "topic INTEGER NOT NULL DEFAULT 0"), ("products", "payqr TEXT NOT NULL DEFAULT ''"),
+                              ("orders", "tracked TEXT NOT NULL DEFAULT ''")):
             if column.split()[0] not in {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}:
-                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")  # for the tracking group
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")  # older shops
         self.config.update(json.loads(self.setting("shop") or "{}"))  # what the owner changed on the settings page
         self.http = None
         self.background = set()
@@ -437,6 +438,8 @@ class Shop:
     def summary(self):
         text = [self.totals()]
         for status, label in OPEN_STATUSES.items():
+            if status == "deposit":
+                continue  # usually a long list: the total above is enough, and /list has the names
             rows = self.db.execute("SELECT * FROM orders WHERE status=? ORDER BY id LIMIT 20", (status,)).fetchall()
             if rows:
                 text.append(f"{label}:\n" + "\n".join(
@@ -867,7 +870,8 @@ class Shop:
 
     def place_order(self, user, body):
         self.expire()
-        if not (self.setting("payqr") or self.config["paynow_id"] and self.config["paynow_name"]):
+        main_way = self.setting("payqr") or self.config["paynow_id"] and self.config["paynow_name"]
+        if not main_way and not self.db.execute("SELECT 1 FROM products WHERE hidden=0 AND payqr<>''").fetchone():
             raise Problem("The shop isn't taking orders yet: payment details haven't been set up.", 503)
         if self.db.execute("SELECT 1 FROM orders WHERE user_id=? AND status='unpaid'", (user["id"],)).fetchone():
             raise Problem("You have an unpaid order. Pay or cancel it first.", 409)
@@ -899,6 +903,8 @@ class Shop:
             total += price * qty
             if method.get("only_tab") and p["category"] != method["only_tab"]:
                 raise Problem(f"{method['label']} is for {method['only_tab']} only. Please choose another way to get your order.")
+        if not main_way and not self.own_qr(items):
+            raise Problem("These items can't be paid together. Please order them one at a time.")
         per = method.get("per_items") or 0  # the fee repeats for every this many items
         fee = method["fee_cents"] * (-(-sum(wanted.values()) // per) if per else 1)
         total += fee
@@ -930,6 +936,11 @@ class Shop:
 
     # ---------- What the shop page sees ----------
 
+    def own_qr(self, items):
+        """The uploaded QR for these items: their own if they all share one, or else the shop's main QR."""
+        found = {self.db.execute("SELECT payqr FROM products WHERE id=?", (i["id"],)).fetchone()["payqr"] for i in items}
+        return found.pop() if len(found) == 1 and "" not in found else self.setting("payqr")
+
     def order_view(self, order, admin=False):
         view = {k: order[k] for k in ("id", "status", "fee", "total", "deposit", "delivery", "created", "expires")}
         view.update(ref=order_ref(order["id"]), items=json.loads(order["items"]),
@@ -939,7 +950,7 @@ class Shop:
                         has_proof=bool(order["proof"]))
         elif order["status"] in ("unpaid", "deposit"):
             pay_ref = view["ref"] + ("B" if order["status"] == "deposit" else "")  # B marks the balance
-            to, name, own = self.config["paynow_id"], self.config["paynow_name"], self.setting("payqr")
+            to, name, own = self.config["paynow_id"], self.config["paynow_name"], self.own_qr(view["items"])
             if own:  # the owner's own QR picture: the customer types the amount
                 qr = f"/photos/{own}"
             elif to and name:
@@ -1257,6 +1268,29 @@ async def post_picture(request):
         name = f"{secrets.token_hex(12)}.{kind}"
         (shop.data / "photos" / name).write_bytes(data)
     shop.save_setting(request.match_info["key"], name)
+    return web.json_response(shop.state(user))
+
+
+@routes.post(r"/api/admin/product/{id:\d+}/payqr")
+async def post_product_qr(request):
+    """Give one product its own payment QR, take it away again, or make it the main QR for the rest of the shop."""
+    shop, user = signed_in(request, admin=True)
+    product_id, action = int(request.match_info["id"]), request.query.get("do")
+    row = shop.db.execute("SELECT payqr FROM products WHERE id=?", (product_id,)).fetchone()
+    if not row:
+        raise Problem("Product not found.", 404)
+    if action == "main":
+        if not row["payqr"]:
+            raise Problem("This product has no QR of its own.")
+        shop.save_setting("payqr", row["payqr"])
+        return web.json_response(shop.state(user))
+    name = ""
+    if action != "remove":
+        data, kind = await read_picture(request)
+        name = f"{secrets.token_hex(12)}.{kind}"
+        (shop.data / "photos" / name).write_bytes(data)
+    with shop.db:
+        shop.db.execute("UPDATE products SET payqr=? WHERE id=?", (name, product_id))
     return web.json_response(shop.state(user))
 
 

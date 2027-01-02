@@ -77,6 +77,10 @@ nav button[aria-current=page]{color:var(--ink);border-color:var(--sun)}
 #toast{pointer-events:none;position:fixed;left:16px;right:16px;bottom:calc(84px + env(safe-area-inset-bottom));max-width:608px;margin:auto;background:#3a3d41;color:#fff;border:1px solid #6a6e74;border-radius:10px;padding:12px 14px;z-index:3}
 #toast:empty{display:none}
 .proof{width:100%;border-radius:10px;margin-bottom:8px}
+summary{display:flex;gap:8px;align-items:center;justify-content:space-between;cursor:pointer;min-height:32px;list-style:none}
+summary::-webkit-details-marker{display:none}
+summary::after{content:"▾";color:var(--soft)}
+details[open] summary::after{content:"▴"}
 .wrap{overflow-wrap:anywhere;white-space:pre-line}
 </style>
 </head>
@@ -96,6 +100,7 @@ const FIELDS = [['name', 'Name', 'name'], ['contact', 'Contact number', 'tel'], 
 
 let S = null, view = 'shop', arg = null, filter = 'all', cat = '', track = 'open', panel = false, query = '', sort = 'new', busy = false, clock = 0;
 let cart = {}, draft = {}, delivery = '', qty = 1;
+const unfolded = new Set();  // products whose list is open in Orders by product
 try { cart = JSON.parse(localStorage.getItem('cart')) || {}; } catch {}
 const saveCart = () => { try { localStorage.setItem('cart', JSON.stringify(cart)); } catch {} };
 
@@ -279,8 +284,9 @@ const views = {
     const s = S.settings, d = S.shop, file = (id, text) => `<label><span>${text}</span><input id="${id}" type="file" accept="image/png,image/jpeg,image/webp"></label>`;
     const area = (name, text, rows, value) => `<label><span>${text}</span><textarea name="${name}" rows="${rows}">${esc(value)}</textarea></label>`;
     return `<h2>Shop settings</h2><form id="notice" class="box"><label><span>Notice at the top of the shop. Leave empty to hide it.</span><input name="text" maxlength="200" value="${esc(S.notice)}" placeholder="Mailing resumes on Monday"></label><button class="btn">Save notice</button></form>
-    <h2>Payment QR</h2><div class="box">${s.payqr ? `<img class="qr" src="/photos/${esc(s.payqr)}" alt="Your payment QR">` : `<p>${s.paynow_id && s.paynow_name ? 'The bot is making a PayNow QR for each order, with the amount filled in.' : 'No payment QR yet. Customers can\'t order until you add one.'}</p>`}
-    ${file('payqr', s.payqr ? 'Choose a picture to replace it' : 'Upload your own payment QR')}${s.payqr ? '<p class="soft">Customers type the amount and order number themselves.</p><button class="btn bad" data-do="unpic" data-arg="payqr">Remove this QR</button>' : ''}</div>
+    <h2>Main payment QR</h2><div class="box">${s.payqr ? `<img class="qr" src="/photos/${esc(s.payqr)}" alt="Your payment QR">` : `<p>${s.paynow_id && s.paynow_name ? 'The bot is making a PayNow QR for each order, with the amount filled in.' : 'No payment QR yet. Customers can\'t order until you add one.'}</p>`}
+    ${file('payqr', s.payqr ? 'Choose a picture to replace it' : 'Upload your own payment QR')}${s.payqr ? '<p class="soft">Customers type the amount and order number themselves.</p><button class="btn bad" data-do="unpic" data-arg="payqr">Remove this QR</button>' : ''}
+    <p class="soft" style="margin:12px 0 0">${S.products.some(p => p.payqr) ? `Used for everything except products with their own QR: ${S.products.filter(p => p.payqr).map(p => esc(p.name)).join(', ')}.` : 'Used for every product. To give one product its own QR, open it in Manage.'}</p></div>
     <h2>Logo</h2><div class="box">${logo()}${file('logo', S.logo ? 'Choose a picture to replace it' : 'Upload your logo')}${S.logo ? '<button class="btn bad" data-do="unpic" data-arg="logo">Remove logo</button>' : ''}</div>
     <h2>Shop details</h2><form id="shop" class="box"><label><span>Line under the logo</span><input name="tagline" maxlength="80" value="${esc(d.tagline)}"></label>
     ${area('welcome', 'Welcome message in the chat', 3, s.welcome)}
@@ -301,22 +307,23 @@ const views = {
     const list = S.tracker.map(p => ({...p, orders: p.orders.filter(want)})), sum = (p, ok) => p.orders.filter(ok).reduce((n, o) => n + o.qty, 0);
     const none = list.filter(p => !p.orders.length);
     return `<h2>Orders by product</h2><div class="chips">${[['open', 'To fulfil'], ['sent', 'Sent'], ['all', 'All']].map(([k, t]) => `<button class="chip" data-do="track" data-arg="${k}" aria-pressed="${k === track}">${t}</button>`).join('')}</div>
-    ${list.filter(p => p.orders.length).map(p => `<div class="box"><div class="row between"><b>${esc(p.name)}</b><b>${sum(p, () => true)} ordered</b></div>
+    ${list.filter(p => p.orders.length).map(p => `<details class="box" data-fold="${p.id}" ${unfolded.has(p.id) ? 'open' : ''}><summary><b class="grow">${esc(p.name)}</b><b>${sum(p, () => true)} ordered</b></summary>
       <p class="soft">${[[sum(p, o => o.status === 'paid'), 'paid in full, to send'], [sum(p, o => ['deposit', 'review2'].includes(o.status) && !notPaid(o)), 'deposit paid'], [sum(p, o => ['unpaid', 'review'].includes(o.status) || notPaid(o)), 'not confirmed'], [sum(p, o => o.status === 'done'), 'sent']].filter(x => x[0]).map(x => x.join(' ')).join(', ')}. ${p.stock} left in stock.</p>
       <table>${p.orders.map(o => `<tr><td><b>${o.qty} ×</b> ${esc(o.who)}<br><span class="soft">${esc(o.ref)}, ${new Date(o.created * 1000).toLocaleDateString('en-SG', {day: 'numeric', month: 'short'})}</span></td>
-        <td><span class="status ${o.status}">${label(o)}</span>${S.admin_orders.some(x => x.id === o.id) ? `<br><button class="chip" data-go="handle" data-arg="${o.id}">Open order</button>` : ''}</td></tr>`).join('')}</table></div>`).join('') || '<p class="box">No orders here.</p>'}
+        <td><span class="status ${o.status}">${label(o)}</span>${S.admin_orders.some(x => x.id === o.id) ? `<br><button class="chip" data-go="handle" data-arg="${o.id}">Open order</button>` : ''}</td></tr>`).join('')}</table></details>`).join('') || '<p class="box">No orders here.</p>'}
     ${none.length ? `<p class="soft">No orders here for: ${none.map(p => esc(p.name)).join(', ')}.</p>` : ''}`;
   },
 
   admin: () => `<button class="btn" data-go="tracker">Orders by product</button><button class="btn alt" data-go="settings">Shop settings</button>
-    <h2>Orders to handle</h2>
-    ${S.admin_orders.map(o => `<button class="box" style="width:100%;text-align:left" data-go="handle" data-arg="${o.id}">
-      <span class="row between"><b>${esc(o.ref)}</b><b>${money(o.total)}</b></span><span class="row between"><span class="status ${o.status}">${{review: 'Check payment', review2: 'Check balance payment', deposit: 'Owes you ' + money(o.due), paid: 'Paid in full, to send'}[o.status]}</span>
+    <h2 style="margin-top:20px">Orders to handle</h2>
+    ${S.admin_orders.filter(o => o.status !== 'deposit').map(o => `<button class="box" style="width:100%;text-align:left" data-go="handle" data-arg="${o.id}">
+      <span class="row between"><b>${esc(o.ref)}</b><b>${money(o.total)}</b></span><span class="row between"><span class="status ${o.status}">${{review: 'Check payment', review2: 'Check balance payment', paid: 'Paid in full, to send'}[o.status]}</span>
       <span class="soft">${esc(o.username ? '@' + o.username : o.details.name)}</span></span></button>`).join('') || '<p class="box">Nothing waiting.</p>'}
+    ${S.admin_orders.some(o => o.status === 'deposit') ? '<p class="soft">Orders with only the deposit paid are in Orders by product.</p>' : ''}
     <div class="row between" style="margin:20px 0 12px"><h2 style="margin:0">Products</h2><button class="chip" data-go="edit">Add product</button></div>
     <div class="chips" style="margin-top:0"><button class="chip" data-go="many">Add a list</button>${S.products.some(p => p.stock < 1) ? '<button class="chip" data-do="clear">Remove all sold out</button>' : ''}</div>
     ${S.products.map(p => `<button class="box" style="width:100%;text-align:left" data-go="edit" data-arg="${p.id}"><span class="row between"><b>${esc(p.name)}</b><b>${money(p.cents)}</b></span>
-      <span class="soft">${stockText(p)}${p.category ? ', ' + esc(p.category) : ''}${p.hidden ? ', hidden' : ''}</span></button>`).join('')}`,
+      <span class="soft">${stockText(p)}${p.category ? ', ' + esc(p.category) : ''}${p.payqr ? ', own QR' : ''}${p.hidden ? ', hidden' : ''}</span></button>`).join('')}`,
 
   handle: () => {
     const o = S.admin_orders?.find(x => x.id === arg);
@@ -342,7 +349,13 @@ const views = {
     <label class="pick"><input type="checkbox" name="preorder" ${p.preorder ? 'checked' : ''}>Pre-order</label>
     <label><span>Pre-order arrival, like End Feb</span><input name="eta" maxlength="40" value="${esc(p.eta)}"></label>
     <label class="pick" style="margin-bottom:12px"><input type="checkbox" name="hidden" ${p.hidden ? 'checked' : ''}>Hide from the shop</label>
-    <button class="btn">Save product</button>${p.id ? `<button type="button" class="btn bad" data-do="delete" data-arg="${p.id}">Remove product</button>` : ''}</form>`;
+    <button class="btn">Save product</button>${p.id ? `<button type="button" class="btn bad" data-do="delete" data-arg="${p.id}">Remove product</button>` : ''}</form>
+    <h2>Payment QR for this product</h2><div class="box">${!p.id ? '<p class="soft">Save the product first. Then open it again to give it its own QR.</p>'
+      : `${p.payqr ? `<img class="qr" src="/photos/${esc(p.payqr)}" alt="This product's payment QR">` : `<p>This product uses your main payment QR${S.settings.payqr ? '' : ' from Shop settings'}.</p>`}
+      <label><span>${p.payqr ? 'Choose a picture to replace it' : 'Upload a different QR for this product only'}</span><input id="prodqr" data-id="${p.id}" type="file" accept="image/png,image/jpeg,image/webp"></label>
+      ${p.payqr ? `${p.payqr === S.settings.payqr ? '<p class="soft">This is also your main QR.</p>' : `<button type="button" class="btn alt" data-do="qrmain" data-arg="${p.id}">Use this QR for the rest of the shop</button>`}
+      <button type="button" class="btn bad" data-do="qrnone" data-arg="${p.id}">Go back to the main QR</button>` : ''}
+      <p class="soft" style="margin-top:12px">If a customer orders this together with products that use another QR, they see the main QR.</p>`}</div>`;
   },
 
   many: () => `<h2>Add a list</h2><form id="many" class="box"><p>One product per line, like this:</p>
@@ -433,6 +446,9 @@ document.addEventListener('click', e => {
   const act = b.dataset.do;
   if (act === 'add') { cart[a] = (cart[a] || 0) + qty; saveCart(); toast('Added to cart'); qty = 1; render(); }
   if (act === 'unpic') keepForm(async () => { take(await api(`admin/picture/${a}?remove=1`, {})); toast('Removed'); });
+  if (act === 'qrnone') keepForm(async () => { take(await api(`admin/product/${a}/payqr?do=remove`, {})); toast('Now using the main QR'); });
+  if (act === 'qrmain') ask('Use this QR for the whole shop? It replaces your main QR. Other products with their own QR keep theirs.',
+    () => keepForm(async () => { take(await api(`admin/product/${a}/payqr?do=main`, {})); toast('Main QR changed'); }));
   if (act === 'track') { track = a; render(); }
   if (act === 'panel') { panel = !panel; render(); }
   if (act === 'remove') { delete cart[a]; saveCart(); render(); }
@@ -457,6 +473,7 @@ document.addEventListener('input', e => {
 document.addEventListener('change', e => {
   const t = e.target;
   if ((t.id === 'logo' || t.id === 'payqr') && t.files[0]) { const f = t.files[0]; toast('Uploading…'); keepForm(async () => { take(await api('admin/picture/' + t.id, f)); toast('Picture saved'); }); }
+  if (t.id === 'prodqr' && t.files[0]) { const f = t.files[0], id = t.dataset.id; toast('Uploading…'); keepForm(async () => { take(await api(`admin/product/${id}/payqr`, f)); toast('QR saved for this product'); }); }
   if (t.id === 'lang') { const lang = t.value; run(async () => take(await api('lang', {lang}))); }
   if (t.id === 'cat') { cat = t.value; render(); }
   if (t.id === 'show') { filter = t.value; showList(); }
@@ -465,11 +482,13 @@ document.addEventListener('change', e => {
   if (t.dataset.qty) setQty(t.dataset.qty, t.dataset.arg, Number(t.value), Number(t.dataset.max));
   if (t.id === 'proof' && t.files[0]) { const f = t.files[0], id = t.dataset.id; toast('Uploading…'); run(async () => { take(await api(`order/${id}/proof`, f)); toast('Screenshot sent. Thank you!'); }); }
 });
-// Saving one part of the settings page redraws it, so put back anything typed in the details form.
+document.addEventListener('toggle', e => { const id = Number(e.target.dataset?.fold); if (id) unfolded[e.target.open ? 'add' : 'delete'](id); }, true);
+// Saving one part of a page redraws it, so put back anything typed in its form.
 const keepForm = (work, saving) => {
-  const old = $('shop') && Object.fromEntries(new FormData($('shop')));
+  const form = () => $('shop') || $('edit'), slot = x => ({checkbox: 'checked', file: 'files'}[x.type] || 'value');
+  const old = form() && [...form().elements].filter(x => x.name).map(x => [x.name, x[slot(x)]]);
   let saved = false;
-  return run(async () => { await work(); saved = true; }).then(() => { if (old && $('shop') && !(saving && saved)) for (const k in old) $('shop').elements[k].value = old[k]; });
+  return run(async () => { await work(); saved = true; }).then(() => { if (old && form() && !(saving && saved)) for (const [k, v] of old) { const x = form().elements[k]; x[slot(x)] = v; } });
 };
 
 document.addEventListener('submit', e => {
