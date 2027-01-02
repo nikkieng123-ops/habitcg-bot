@@ -110,6 +110,35 @@ def paid_so_far(order):
     return order["deposit"] if order["status"] in ("deposit", "review2", "refused") else 0
 
 
+def status_text(order):
+    """Like STATUS_TEXT, but an order added by hand can be saved before anything is paid."""
+    return "Not paid yet" if order["status"] == "deposit" and not order["deposit"] else STATUS_TEXT[order["status"]]
+
+
+def read_orders(text):
+    """Read the owner's own list: "Name $780", then lines like "2x set @buyer deposit". Gives (orders, problems)."""
+    orders, problems, name, cents, usual = [], [], "", 0, None
+    for line in filter(None, map(str.strip, text.splitlines())):
+        word = re.search(r"\b(unpaid|paid|deposit)\b(?:\s*\$\s*([\d,]+(?:\.\d\d?)?))?\s*$", line, re.I)
+        pay = (word[1].lower(), round(float(word[2].replace(",", "")) * 100) if word[2] else None) if word else None
+        buyer = re.match(r"(\d{1,4})\s*x\b\s*(.*)", line[:word.start()] if word else line, re.I)
+        price = re.search(r"\$\s*(\d[\d,]*(?:\.\d\d?)?)", line)
+        if buyer:
+            user = re.search(r"@\s*(\w{3,32})", buyer[2], re.ASCII)
+            who = re.sub(r"^(sets?|upcs?|box(es)?|packs?|pcs?)\s+", "", buyer[2], flags=re.I).strip(" -,:")
+            if name and cents and int(buyer[1]) and (user or who and "@" not in who):
+                orders.append({"product": name, "cents": cents, "qty": int(buyer[1]), "username": user[1] if user else "",
+                               "name": "" if user else who[:80], "pay": pay or usual})
+                continue
+        elif price:
+            name = line[:price.start()].strip(" -,:")[:120] or name
+            cents, usual = round(float(price[1].replace(",", "")) * 100), pay
+            if name and 0 < cents < 10**8:
+                continue
+        problems.append(line[:100])
+    return orders, problems
+
+
 def amount_due(order):
     """What this order's current step is about: the first payment, the balance, or the whole sale."""
     if order["status"] in ("deposit", "review2"):
@@ -207,6 +236,7 @@ class Shop:
         self.config.update(json.loads(self.setting("shop") or "{}"))  # what the owner changed on the settings page
         self.http = None
         self.background = set()
+        self.pending = {}  # lists of orders waiting for the owner to tap Save
         self.refusal = ""
         if not self.db.execute("SELECT 1 FROM products").fetchone():
             self.add_samples()
@@ -335,7 +365,7 @@ class Shop:
     @staticmethod
     def customer(order):
         name = json.loads(order["details"])["name"]
-        return f"{name} (@{order['username']})" if order["username"] else name
+        return f"{name} (@{order['username']})" if order["username"] and order["user_id"] else name
 
     def summary(self):
         text = [self.totals()]
@@ -377,6 +407,8 @@ class Shop:
             if not await self.send_list(chat):
                 await self.call("sendMessage", chat_id=chat, text="No open orders right now.")
             return
+        elif command == "/add" and private and sender.get("id") in self.admins:
+            text, markup = self.preview_orders(message["text"].split(None, 1)[1] if len(words) > 1 else "")
         elif command == "/track" and sender.get("id") in self.admins:
             text = await self.on_track(message["chat"], private, words[1:] == ["off"])
         elif not private:
@@ -435,7 +467,16 @@ class Shop:
             await (self.on_history(user_id) if query["data"] == "m:history" else self.on_invoice(user_id, ""))
             return
         answer = "You can't do that."
-        if query["from"]["id"] in self.admins:
+        if query["from"]["id"] in self.admins and query.get("data", "").startswith("a:"):
+            _, key, pay = query["data"].split(":")
+            orders = self.pending.pop(key, None)
+            answer = ("Not saved." if pay == "no" else self.add_orders(orders, pay)) if orders else "Already used. Send the list again if needed."
+            if query.get("message"):
+                await self.call("editMessageReplyMarkup", chat_id=query["message"]["chat"]["id"],
+                                message_id=query["message"]["message_id"], reply_markup={"inline_keyboard": []})
+                await self.call("sendMessage", chat_id=query["message"]["chat"]["id"], text=answer)
+                answer = ""
+        elif query["from"]["id"] in self.admins:
             try:
                 _, action, order_id, seen = query.get("data", "").split(":")
                 order = self.move_order(int(order_id), action, seen)
@@ -516,12 +557,73 @@ class Shop:
                 log.exception("Could not update the tracking group")
             await asyncio.sleep(2)
 
+    # ---------- Orders taken outside the bot, added by the owner with /add ----------
+
+    def find_product(self, name):
+        return next((p for p in self.db.execute("SELECT * FROM products WHERE hidden<2 ORDER BY hidden,id")
+                     if p["name"].strip().casefold() == name.casefold()), None)
+
+    def preview_orders(self, text):
+        """What /add understood, with buttons to save it. Nothing is saved yet."""
+        if not text:
+            return ("To add orders you took outside the bot, send them like this:\n\n/add\nVday Box $47\n2x @buyer paid\n1x John deposit\n"
+                    "1x @friend unpaid\n\n\"deposit\" means the usual deposit. For another amount, write deposit $50. You can leave these words out "
+                    "and choose for everyone with a button."), None
+        orders, problems = read_orders(text)
+        if problems or not orders:
+            return ("Nothing was saved. I couldn't read these lines:\n\n" + "\n".join(problems[:20]) if problems else
+                    "I found no orders in that."), None
+        lines, last = [], None
+        for o in orders:
+            if last != (o["product"], o["cents"]):
+                last = o["product"], o["cents"]
+                count = sum(x["qty"] for x in orders if (x["product"], x["cents"]) == last)
+                lines += ["", f"📦 {o['product']}, {money(o['cents'])} each ({count})"]
+            lines.append(f"{o['qty']}x {'@' + o['username'] if o['username'] else o['name']}"
+                         + (f", {o['pay'][0]}" + (f" {money(o['pay'][1])}" if o["pay"][1] else "") if o["pay"] else ""))
+        text = f"Please check this. {len(orders)} orders, {money(sum(o['qty'] * o['cents'] for o in orders))} in total:\n" + "\n".join(lines)
+        text = text[:3300] + ("\n..." if len(text) > 3300 else "")
+        names = dict.fromkeys(o["product"] for o in orders)
+        if new := [n for n in names if not self.find_product(n)]:
+            text += "\n\nNot in your shop yet, so I'll add as hidden products: " + ", ".join(new)[:400]
+        saved = {(i["name"].casefold(), i["cents"], i["qty"], o["username"] or json.loads(o["details"])["name"])
+                 for o in self.db.execute("SELECT * FROM orders WHERE user_id=0 AND status IN('deposit','paid')") for i in json.loads(o["items"])}
+        if again := sum((o["product"].casefold(), o["cents"], o["qty"], o["username"] or o["name"]) in saved for o in orders):
+            text += f"\n\n⚠️ {again} of these look already added. Saving adds them again."
+        text += "\n\nYour stock numbers won't change, and customers won't be messaged."
+        key = secrets.token_hex(4)
+        self.pending[key] = orders
+        if all(o["pay"] for o in orders):
+            choices = [("💾 Save", "unpaid")]
+        else:
+            text += "\n\nWhat have they paid so far? Tap one to save."
+            choices = [("💰 Deposit paid", "deposit"), ("✅ Paid in full", "paid"), ("⏳ Not paid yet", "unpaid")]
+        return text, {"inline_keyboard": [[{"text": label, "callback_data": f"a:{key}:{pay}"}] for label, pay in [*choices, ("✖️ Don't save", "no")]]}
+
+    def add_orders(self, orders, usual):
+        percent, now = self.config["deposit_percent"], int(time.time())
+        with self.db:
+            for o in orders:
+                product = self.find_product(o["product"])
+                product_id = product["id"] if product else self.db.execute(
+                    "INSERT INTO products(name,cents,hidden) VALUES(?,?,1)", (o["product"], o["cents"])).lastrowid
+                total = o["qty"] * o["cents"]
+                pay, amount = o["pay"] or (usual, None)
+                paid = {"paid": total, "unpaid": 0}.get(pay, (total * percent + 50) // 100 if amount is None else min(amount, total))
+                item = {"id": product_id, "name": product["name"] if product else o["product"], "qty": o["qty"], "cents": o["cents"]}
+                self.db.execute("INSERT INTO orders(user_id,username,status,items,fee,total,deposit,delivery,details,created,expires)"
+                                " VALUES(0,?,?,?,0,?,?,'Added by hand',?,?,0)",
+                                (o["username"], "paid" if paid == total else "deposit", json.dumps([item]), total, paid,
+                                 json.dumps({"name": o["name"] or "@" + o["username"]}), now))
+                self.db.execute("UPDATE products SET sold=sold+? WHERE id=?", (o["qty"], product_id))
+        return f"Saved {len(orders)} orders. Send /list to see them."
+
     def order_list(self):
         """Who bought what: every confirmed or just paid order that hasn't been sent, by product and price."""
         products = {}
         for order in self.db.execute("SELECT * FROM orders WHERE status IN('review','deposit','review2','paid') ORDER BY id"):
             who = "@" + order["username"] if order["username"] else json.loads(order["details"])["name"]
-            icon = TRACK_ICONS[order["status"]]
+            icon = "⏳" if status_text(order) == "Not paid yet" else TRACK_ICONS[order["status"]]
             for item in json.loads(order["items"]):
                 name = self.db.execute("SELECT name FROM products WHERE id=?", (item["id"],)).fetchone()["name"]
                 buyers = products.setdefault((item["id"], name), {}).setdefault(item["cents"], {})
@@ -544,7 +646,7 @@ class Shop:
             return False
         now = time.gmtime(time.time() + 8 * 3600)  # Singapore time
         text = "\n\n➖➖➖➖➖➖\n\n".join([f"📋 <b>ORDER LIST</b>\n{time.strftime('%d %b %Y, %I:%M %p', now)}", *blocks,
-                                      "✅ paid in full  💰 deposit paid  🔎 checking payment"])
+                                      "✅ paid in full  💰 deposit paid  🔎 checking payment  ⏳ not paid yet"])
         parts = [""]
         for line in text.split("\n"):
             if len(parts[-1]) + len(line) > 3500:
@@ -573,7 +675,7 @@ class Shop:
 
     async def track(self, chat, order):
         for item in json.loads(order["items"]):
-            text = (f"{TRACK_ICONS.get(order['status'], '❌')} {STATUS_TEXT[order['status']]}\n{item['qty']} x {item['name']}\n"
+            text = (f"{TRACK_ICONS.get(order['status'], '❌') if order['deposit'] else '⏳'} {status_text(order)}\n{item['qty']} x {item['name']}\n"
                     f"{self.customer(order)}\n{order_ref(order['id'])}, {order['delivery']}")
             key = (order["id"], item["id"])
             posted = self.db.execute("SELECT message_id FROM track WHERE order_id=? AND product_id=?", key).fetchone()
@@ -617,7 +719,7 @@ class Shop:
     def release(self, order, status):
         """Close an unpaid order and put its items back on sale."""
         self.db.execute("UPDATE orders SET status=? WHERE id=?", (status, order["id"]))
-        for item in json.loads(order["items"]):
+        for item in json.loads(order["items"]) if order["user_id"] else []:  # orders added by hand never took stock
             self.db.execute("UPDATE products SET stock=stock+? WHERE id=?", (item["qty"], item["id"]))
 
     def expire(self):
@@ -669,6 +771,8 @@ class Shop:
                     "refused": f"Order {ref} was cancelled by the shop. Please message us about your deposit.",
                     "done": f"Order {ref} has been sent or handed over. Enjoy!"}[new]
         self.post_update(order_id)
+        if not order["user_id"]:  # added by hand: there is no chat to write to
+            return self.order(order_id)
         if new in ("deposit", "paid") and action != "reject":
             self.later(self.send_invoice(order_id))
         self.later(self.tell(order["user_id"], text))
@@ -788,7 +892,7 @@ class Shop:
             for item in json.loads(o["items"]):
                 if item["id"] in found:
                     found[item["id"]]["orders"].append({
-                        "id": o["id"], "ref": order_ref(o["id"]), "status": o["status"], "qty": item["qty"], "created": o["created"],
+                        "id": o["id"], "ref": order_ref(o["id"]), "status": o["status"], "deposit": o["deposit"], "qty": item["qty"], "created": o["created"],
                         "who": "@" + o["username"] if o["username"] else json.loads(o["details"]).get("name", "")})
         return [p for p in found.values() if p["orders"] or not p["hidden"]]
 
