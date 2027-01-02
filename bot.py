@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS orders(
   expires INTEGER NOT NULL, proof TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS orders_user ON orders(user_id);
 CREATE TABLE IF NOT EXISTS profiles(user_id INTEGER PRIMARY KEY, details TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS langs(user_id INTEGER PRIMARY KEY, lang TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS track(order_id INTEGER, product_id INTEGER, message_id INTEGER, PRIMARY KEY(order_id, product_id));
 """
@@ -66,6 +67,15 @@ UPDATE_TITLES = {"unpaid": "🆕 NEW ORDER, waiting for payment", "review": "�
 TRACK_ICONS = {"review": "🔎", "deposit": "💰", "review2": "🔎", "paid": "✅", "done": "📦"}
 TRACK_PAUSE = 3  # seconds between orders: Telegram allows about 20 messages a minute in a group
 
+# lang.json: English text -> [Korean, Thai, Vietnamese, Indonesian]. {0} is any text, {0#} a number and {0$} a price.
+# Text that isn't in the file, such as product names, stays as it is.
+LANGS = {"en": "English", "ko": "한국어", "th": "ไทย", "vi": "Tiếng Việt", "id": "Bahasa Indonesia"}
+TEXTS = json.loads((HERE / "lang.json").read_text(encoding="utf-8"))
+WORDS = {lang: {text: found[i] for text, found in TEXTS.items()} for i, lang in enumerate(list(LANGS)[1:])}
+HOLES = {"": "(.+?)", "#": r"(\d+)", "$": r"(\$[\d,.]+?)"}
+PATTERNS = {text: re.compile("".join(HOLES[x[2:-1]] if re.fullmatch(r"\{\d[#$]?\}", x) else re.escape(x)
+                                     for x in re.split(r"(\{\d[#$]?\})", text))) for text in TEXTS if "{0" in text}
+
 # action -> {status it starts from: new status}
 TRANSITIONS = {
     "approve": {"review": "deposit", "review2": "paid"},
@@ -89,6 +99,16 @@ class Problem(Exception):
 
 def money(cents):
     return f"${cents / 100:,.2f}"
+
+
+def translate(line, lang):
+    words = WORDS[lang]
+    if line in words:
+        return words[line]
+    for text, pattern in PATTERNS.items():
+        if found := pattern.fullmatch(line):
+            return re.sub(r"\{(\d)\}", lambda hole: words.get(found[int(hole[1]) + 1], found[int(hole[1]) + 1]), words[text])
+    return line
 
 
 def order_ref(order_id):
@@ -252,7 +272,24 @@ class Shop:
 
     # ---------- Telegram ----------
 
+    def lang(self, user_id, phone=""):
+        """The language someone chose. Until they choose, it is their phone's if the shop has it, or else English."""
+        row = self.db.execute("SELECT lang FROM langs WHERE user_id=?", (user_id,)).fetchone()
+        if not row and (phone := (phone or "").split("-")[0]) in WORDS:
+            self.set_lang(user_id, phone)
+            return phone
+        return row["lang"] if row else "en"
+
+    def set_lang(self, user_id, lang):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO langs VALUES(?,?)", (user_id, lang))
+
     async def call(self, method, _photo=None, **params):
+        if method == "sendMessage" and "parse_mode" not in params and (lang := self.lang(params["chat_id"])) != "en":
+            params["text"] = "\n".join(translate(line, lang) for line in params["text"].split("\n"))
+            for row in params.get("reply_markup", {}).get("inline_keyboard", []):
+                for button in row:
+                    button["text"] = translate(button["text"], lang)
         try:
             if _photo:
                 form = aiohttp.FormData()
@@ -293,7 +330,19 @@ class Shop:
             [self.page_button("🛍 Open the shop")],
             [self.page_button("🛒 Cart", "cart"), self.page_button("💳 Pay now", "pay")],
             [self.page_button("🏠 Address", "profile"), {"text": "📜 History", "callback_data": "m:history"}],
-            [{"text": "🧾 My invoice", "callback_data": "m:invoice"}, self.page_button("📋 Shop terms", "terms")]]}
+            [{"text": "🧾 My invoice", "callback_data": "m:invoice"}, self.page_button("📋 Shop terms", "terms")],
+            [{"text": "🌐 Language / 언어 / ภาษา", "callback_data": "m:lang"}]]}
+
+    def welcome(self):
+        text = self.config["welcome"] + ("\n\n/cart: See your cart\n/invoice: Get your latest invoice\n/address: Your delivery address"
+                                         "\n/history: Your past purchases\n/language: Change language")
+        if self.config["support"]:
+            text += f"\n\nQuestions? Message @{self.config['support']}"
+        return text, self.menu()
+
+    @staticmethod
+    def lang_menu():
+        return {"inline_keyboard": [[{"text": name, "callback_data": f"l:{lang}"}] for lang, name in LANGS.items()]}
 
     async def tell(self, user_id, text):
         await self.call("sendMessage", chat_id=user_id, text=text,
@@ -399,6 +448,8 @@ class Shop:
         words = (message.get("text") or "").split()
         command = words[0].split("@")[0].lower() if words else ""
         markup = None
+        if private:
+            self.lang(chat, sender.get("language_code"))
         if command == "/id":
             text = f"Your Telegram ID is {chat}" if private else f"This chat's ID is {chat}"
         elif command == "/summary" and sender.get("id") in self.admins and (private or chat in self.updates_chats):
@@ -421,14 +472,12 @@ class Shop:
             return
         elif command == "/cart":
             text, markup = "Tap below to see your cart.", self.shop_button("🛒 Open my cart", "cart")
+        elif command in ("/language", "/lang"):
+            text, markup = "🌐 Language / 언어 / ภาษา / Ngôn ngữ / Bahasa", self.lang_menu()
         elif command == "/address":
             text, markup = self.address_text(chat), self.shop_button("🏠 Change my address", "profile")
         else:
-            text, markup = self.config["welcome"], self.menu()
-            text += ("\n\n/cart: See your cart\n/invoice: Get your latest invoice"
-                     "\n/address: Your delivery address\n/history: Your past purchases")
-            if self.config["support"]:
-                text += f"\n\nQuestions? Message @{self.config['support']}"
+            text, markup = self.welcome()
         await self.call("sendMessage", chat_id=chat, text=text, **({"reply_markup": markup} if markup else {}))
 
     def address_text(self, user_id):
@@ -466,6 +515,16 @@ class Shop:
             user_id = query["from"]["id"]
             await (self.on_history(user_id) if query["data"] == "m:history" else self.on_invoice(user_id, ""))
             return
+        if query.get("data") == "m:lang" or query.get("data", "").startswith("l:"):
+            user_id, lang = query["from"]["id"], query["data"][2:]
+            await self.call("answerCallbackQuery", callback_query_id=query["id"])
+            if lang in LANGS:
+                self.set_lang(user_id, lang)
+                text, markup = self.welcome()
+            else:
+                text, markup = "🌐 Language / 언어 / ภาษา / Ngôn ngữ / Bahasa", self.lang_menu()
+            await self.call("sendMessage", chat_id=user_id, text=text, reply_markup=markup)
+            return
         answer = "You can't do that."
         if query["from"]["id"] in self.admins and query.get("data", "").startswith("a:"):
             _, key, pay = query["data"].split(":")
@@ -496,12 +555,12 @@ class Shop:
         await self.call("answerCallbackQuery", callback_query_id=query["id"], text=answer)
 
     async def poll(self):
-        await self.call("setMyCommands", commands=[
-            {"command": "start", "description": "Open the shop"},
-            {"command": "cart", "description": "See your cart"},
-            {"command": "invoice", "description": "Your latest invoice"},
-            {"command": "address", "description": "Your delivery address"},
-            {"command": "history", "description": "Your past purchases"}])
+        commands = {"start": "Open the shop", "cart": "See your cart", "invoice": "Your latest invoice",
+                    "address": "Your delivery address", "history": "Your past purchases", "language": "Change language"}
+        for lang in LANGS:
+            await self.call("setMyCommands", commands=[
+                {"command": k, "description": v if lang == "en" else translate(v, lang)} for k, v in commands.items()],
+                **({} if lang == "en" else {"language_code": lang}))
         await self.call("setChatMenuButton", menu_button={
             "type": "web_app", "text": "Shop", "web_app": {"url": self.url}})
         offset = 0
@@ -869,7 +928,8 @@ class Shop:
         products = [{**dict(r), "tiers": json.loads(r["tiers"])} for r in rows]
         profile = self.db.execute("SELECT details FROM profiles WHERE user_id=?", (user["id"],)).fetchone()
         orders = self.db.execute("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 50", (user["id"],))
-        view = {"shop": {k: self.config[k] for k in ("name", "tagline", "delivery", "hold_minutes", "deposit_percent", "terms")},
+        lang = self.lang(user["id"], user.get("language_code"))
+        view = {"lang": lang, "langs": LANGS, "words": WORDS.get(lang), "shop": {k: self.config[k] for k in ("name", "tagline", "delivery", "hold_minutes", "deposit_percent", "terms")},
                 "notice": self.setting("notice"), "logo": self.setting("logo"), "categories": self.categories(),
                 "support": self.config["support"], "now": int(time.time()), "admin": admin, "products": products,
                 "details": json.loads(profile[0]) if profile else {},
@@ -1066,6 +1126,16 @@ async def health(request):
 @routes.get("/api/state")
 async def get_state(request):
     shop, user = signed_in(request)
+    return web.json_response(shop.state(user))
+
+
+@routes.post("/api/lang")
+async def post_lang(request):
+    shop, user = signed_in(request)
+    lang = (await read_json(request)).get("lang")
+    if not isinstance(lang, str) or lang not in LANGS:
+        raise Problem("That request wasn't valid.")
+    shop.set_lang(user["id"], lang)
     return web.json_response(shop.state(user))
 
 
