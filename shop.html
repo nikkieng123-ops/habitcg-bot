@@ -100,7 +100,7 @@ try { cart = JSON.parse(localStorage.getItem('cart')) || {}; } catch {}
 const saveCart = () => { try { localStorage.setItem('cart', JSON.stringify(cart)); } catch {} };
 
 let toastTimer;
-function toast(text) { $('toast').textContent = text; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').textContent = '', text.length > 30 ? 6000 : 2500); }
+function toast(text) { text = tr(text); $('toast').textContent = text; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').textContent = '', text.length > 30 ? 6000 : 2500); }
 
 async function api(path, body) {
   const isFile = body instanceof Blob;
@@ -111,7 +111,7 @@ async function api(path, body) {
   if (!r.ok) throw new Error(data.error || 'Something went wrong. Please try again.');
   return data;
 }
-function take(data) { S = data; clock = data.now - Date.now() / 1000; return data; }
+function take(data) { S = data; rules(); clock = data.now - Date.now() / 1000; return data; }
 async function run(work) {
   if (busy) return;
   busy = true;
@@ -124,6 +124,38 @@ async function run(work) {
   busy = false;
   render();
 }
+
+// Languages: S.words maps English text to the chosen language, where {0} is any text, {0#} a number and {0$} a price.
+let RULES = [];
+function rules() {
+  const holes = {'': '(.+?)', '#': '(\\d+)', '$': '(\\$[\\d,.]+?)'};
+  RULES = Object.keys(S.words || {}).filter(k => k.includes('{0')).map(k => [new RegExp('^' + k.split(/(\{\d[#$]?\})/).map(x =>
+    /^\{\d[#$]?\}$/.test(x) ? holes[x.slice(2, -1)] : x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('') + '$'), S.words[k]]);
+  document.documentElement.lang = S.lang;
+}
+function tr(text) {
+  const words = S?.words, key = text.trim().replace(/\s+/g, ' ');
+  if (!words || !key) return text;
+  let out = words[key];
+  for (const [rule, to] of out ? [] : RULES) {
+    const m = key.match(rule);
+    if (m) { out = to.replace(/\{(\d)\}/g, (_, n) => words[m[+n + 1]] || m[+n + 1]); break; }
+  }
+  return out ? text.replace(text.trim(), () => out) : text;
+}
+function localize(root) {
+  if (!S.words) return;
+  const names = new Set(S.products.map(p => p.name)), walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let n; n = walk.nextNode();) {
+    const box = n.parentElement, text = n.nodeValue;
+    if (!text.trim() || names.has(text.trim()) || box.closest('.wrap, textarea')) continue;
+    if (box.tagName === 'OPTION') box.value = box.value;  // keep the English value when only its text changes
+    n.nodeValue = tr(text);
+  }
+  for (const a of ['placeholder', 'aria-label']) root.querySelectorAll(`[${a}]`).forEach(x => x.setAttribute(a, tr(x.getAttribute(a))));
+}
+const showList = () => { $('list').innerHTML = grid(); localize($('list')); };
+const langPick = () => `<select id="lang" aria-label="Language" style="width:auto;min-width:0">${Object.entries(S.langs).map(([k, x]) => `<option value="${k}" ${k === S.lang ? 'selected' : ''}>${x}</option>`).join('')}</select>`;
 
 const product = id => S.products.find(p => p.id === Number(id));
 const unit = (p, n) => p.tiers.reduce((best, t) => n >= t.qty ? Math.min(best, t.cents) : best, p.cents);
@@ -172,7 +204,7 @@ const views = {
   shop: () => {
     const all = tabs();
     if (!all.includes(cat)) cat = '';
-    return `<h1 style="margin-bottom:4px">${logo() || esc(S.shop.name)}</h1><p class="soft" style="margin-bottom:16px">${esc(S.shop.tagline)}</p>${S.notice ? `<div class="notice">${esc(S.notice)}</div>` : ''}
+    return `<div class="row between" style="margin-bottom:4px"><h1>${logo() || esc(S.shop.name)}</h1>${langPick()}</div><p class="soft" style="margin-bottom:16px">${esc(S.shop.tagline)}</p>${S.notice ? `<div class="notice">${esc(S.notice)}</div>` : ''}
     <div class="tools"><select id="cat" aria-label="Category"><option value="">All products</option>${all.map(c => `<option ${c === cat ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>
     <input id="q" type="search" placeholder="Search items" aria-label="Search items" value="${esc(query)}">
     <button class="icon" data-do="panel" aria-label="Filter and sort" aria-expanded="${panel}">${icon('filter')}</button></div>
@@ -239,9 +271,9 @@ const views = {
       : '<p class="box">No orders yet.</p>'}${S.orders.length ? '<p class="soft">Tap an order to pay or see its invoice.</p>' : ''}${help()}`,
 
   profile: () => `<h2>My address</h2><p class="soft">Saved here, so you don't have to type it at checkout.</p><form id="details" class="box">${fields(true, S.details, false)}<button class="btn">Save details</button></form>
-    <button class="btn alt" data-go="terms">Shop terms</button>${help()}`,
+    <button class="btn alt" data-go="terms">Shop terms</button><p class="row between" style="margin-top:12px"><span>Language</span>${langPick()}</p>${help()}`,
 
-  terms: () => `<h2>Shop terms</h2><div class="box">${S.shop.terms.map(t => `<p>${esc(t)}</p>`).join('')}</div>${help()}`,
+  terms: () => `<h2>Shop terms</h2><div class="box">${S.shop.terms.map(t => `<p>${esc(t)}</p>`).join('')}</div>${S.words ? '<p class="soft">This is a translation. If anything differs, the English version applies.</p>' : ''}${help()}`,
 
   settings: () => {
     const s = S.settings, d = S.shop, file = (id, text) => `<label><span>${text}</span><input id="${id}" type="file" accept="image/png,image/jpeg,image/webp"></label>`;
@@ -350,6 +382,8 @@ function render() {
   const tab = {product: 'shop', order: 'me', terms: 'profile', handle: 'admin', edit: 'admin', many: 'admin', settings: 'admin', tracker: 'admin', invoice: 'me'}[view] || view;
   $('nav').innerHTML = [['shop', 'Shop'], ['cart', 'Cart', count], ['me', 'Orders'], ['profile', 'Profile'], ...(S.admin ? [['admin', 'Manage', todo]] : [])]
     .map(([v, t, n]) => `<button data-go="${v}" ${v === tab ? 'aria-current="page"' : ''}><span>${icon(v)}${n ? `<i>${n}</i>` : ''}</span>${t}</button>`).join('');
+  localize($('nav'));
+  if (tab !== 'admin') localize($('app'));
   ['shop', 'cart', 'me', 'profile', 'admin'].includes(view) ? tg?.BackButton?.hide() : tg?.BackButton?.show();
   tick();
 }
@@ -413,19 +447,20 @@ document.addEventListener('click', e => {
   if (act === 'proof') fetch(`/api/admin/order/${a}/proof`, {headers: {'X-Init-Data': tg?.initData || ''}}).then(r => r.ok ? r.blob() : Promise.reject())
     .then(x => { $('proofbox').innerHTML = `<img class="proof" src="${URL.createObjectURL(x)}" alt="Payment screenshot">`; }).catch(() => toast('Could not load the screenshot.'));
 });
-function ask(text, yes) { tg?.showConfirm && tg.isVersionAtLeast?.('6.2') ? tg.showConfirm(text, ok => ok && yes()) : confirm(text) && yes(); }
+function ask(text, yes) { text = tr(text); tg?.showConfirm && tg.isVersionAtLeast?.('6.2') ? tg.showConfirm(text, ok => ok && yes()) : confirm(text) && yes(); }
 
 document.addEventListener('input', e => {
   const t = e.target;
-  if (t.id === 'q') { query = t.value; $('list').innerHTML = grid(); }
+  if (t.id === 'q') { query = t.value; showList(); }
   if (t.form?.id === 'checkout' && t.name !== 'delivery') draft[t.name] = t.value;
 });
 document.addEventListener('change', e => {
   const t = e.target;
   if ((t.id === 'logo' || t.id === 'payqr') && t.files[0]) { const f = t.files[0]; toast('Uploading…'); keepForm(async () => { take(await api('admin/picture/' + t.id, f)); toast('Picture saved'); }); }
+  if (t.id === 'lang') { const lang = t.value; run(async () => take(await api('lang', {lang}))); }
   if (t.id === 'cat') { cat = t.value; render(); }
-  if (t.id === 'show') { filter = t.value; $('list').innerHTML = grid(); }
-  if (t.id === 'sort') { sort = t.value; $('list').innerHTML = grid(); }
+  if (t.id === 'show') { filter = t.value; showList(); }
+  if (t.id === 'sort') { sort = t.value; showList(); }
   if (t.name === 'delivery') { delivery = t.value; render(); }
   if (t.dataset.qty) setQty(t.dataset.qty, t.dataset.arg, Number(t.value), Number(t.dataset.max));
   if (t.id === 'proof' && t.files[0]) { const f = t.files[0], id = t.dataset.id; toast('Uploading…'); run(async () => { take(await api(`order/${id}/proof`, f)); toast('Screenshot sent. Thank you!'); }); }
