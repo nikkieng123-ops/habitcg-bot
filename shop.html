@@ -270,9 +270,9 @@ const views = {
     const none = list.filter(p => !p.orders.length);
     return `<h2>Orders by product</h2><div class="chips">${[['open', 'To fulfil'], ['sent', 'Sent'], ['all', 'All']].map(([k, t]) => `<button class="chip" data-do="track" data-arg="${k}" aria-pressed="${k === track}">${t}</button>`).join('')}</div>
     ${list.filter(p => p.orders.length).map(p => `<div class="box"><div class="row between"><b>${esc(p.name)}</b><b>${sum(p, () => true)} ordered</b></div>
-      <p class="soft">${[[sum(p, o => o.status === 'paid'), 'paid in full, to send'], [sum(p, o => ['deposit', 'review2'].includes(o.status)), 'deposit paid'], [sum(p, o => ['unpaid', 'review'].includes(o.status)), 'not confirmed'], [sum(p, o => o.status === 'done'), 'sent']].filter(x => x[0]).map(x => x.join(' ')).join(', ')}. ${p.stock} left in stock.</p>
+      <p class="soft">${[[sum(p, o => o.status === 'paid'), 'paid in full, to send'], [sum(p, o => ['deposit', 'review2'].includes(o.status) && !notPaid(o)), 'deposit paid'], [sum(p, o => ['unpaid', 'review'].includes(o.status) || notPaid(o)), 'not confirmed'], [sum(p, o => o.status === 'done'), 'sent']].filter(x => x[0]).map(x => x.join(' ')).join(', ')}. ${p.stock} left in stock.</p>
       <table>${p.orders.map(o => `<tr><td><b>${o.qty} ×</b> ${esc(o.who)}<br><span class="soft">${esc(o.ref)}, ${new Date(o.created * 1000).toLocaleDateString('en-SG', {day: 'numeric', month: 'short'})}</span></td>
-        <td><span class="status ${o.status}">${STATUS[o.status]}</span>${S.admin_orders.some(x => x.id === o.id) ? `<br><button class="chip" data-go="handle" data-arg="${o.id}">Open order</button>` : ''}</td></tr>`).join('')}</table></div>`).join('') || '<p class="box">No orders here.</p>'}
+        <td><span class="status ${o.status}">${label(o)}</span>${S.admin_orders.some(x => x.id === o.id) ? `<br><button class="chip" data-go="handle" data-arg="${o.id}">Open order</button>` : ''}</td></tr>`).join('')}</table></div>`).join('') || '<p class="box">No orders here.</p>'}
     ${none.length ? `<p class="soft">No orders here for: ${none.map(p => esc(p.name)).join(', ')}.</p>` : ''}`;
   },
 
@@ -289,7 +289,7 @@ const views = {
   handle: () => {
     const o = S.admin_orders?.find(x => x.id === arg);
     if (!o) return '<p class="box">This order is closed.</p>';
-    return `<h2>Order ${esc(o.ref)}</h2><p class="status ${o.status}">${STATUS[o.status]}</p>
+    return `<h2>Order ${esc(o.ref)}</h2><p class="status ${o.status}">${label(o)}</p>
     <div class="box"><p><b>${esc(o.username ? '@' + o.username : 'No Telegram username')}</b></p>${FIELDS.map(([k, t]) => o.details[k] ? `<p class="wrap"><span class="soft">${t}:</span> ${esc(o.details[k])}</p>` : '').join('')}</div>
     ${receipt(o)}${o.has_proof ? `<div id="proofbox"><button class="btn alt" data-do="proof" data-arg="${o.id}">Show payment screenshot</button></div><br>` : ''}
     ${checking(o) ? `<p class="soft">Check that ${money(o.due)} reached your bank before approving.</p><div class="row">${move(o, 'reject', 'Reject', 'bad')}${move(o, 'approve', 'Approve payment')}</div>` : ''}
@@ -330,6 +330,8 @@ const views = {
   }
 };
 
+const notPaid = o => o.status === 'deposit' && !o.deposit;  // added by hand, nothing paid
+const label = o => notPaid(o) ? 'Not paid yet' : STATUS[o.status];
 const move = (o, action, text, look = '') => `<button class="btn ${look}" data-do="move" data-seen="${o.status}" data-arg="${o.id}/${action}">${text}</button>`;
 const stepper = (kind, id, n, max) => `<div class="step"><button type="button" data-step="-1" data-kind="${kind}" data-arg="${id}" aria-label="One less">−</button>
   <input inputmode="numeric" data-qty="${kind}" data-arg="${id}" data-max="${max}" value="${n}" aria-label="Quantity"><button type="button" data-step="1" data-kind="${kind}" data-arg="${id}" aria-label="One more">+</button></div>`;
