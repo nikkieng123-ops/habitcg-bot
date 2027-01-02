@@ -276,6 +276,8 @@ const views = {
       : '<p class="box">No orders yet.</p>'}${S.orders.length ? '<p class="soft">Tap an order to pay or see its invoice.</p>' : ''}${help()}`,
 
   profile: () => `<h2>My address</h2><p class="soft">Saved here, so you don't have to type it at checkout.</p><form id="details" class="box">${fields(true, S.details, false)}<button class="btn">Save details</button></form>
+    ${S.admin ? '' : S.bulk ? '<p class="box"><span class="status paid">Bulk prices unlocked</span><br><span class="soft">You\'ll see them on each product.</span></p>'
+      : '<form id="code" class="box"><label><span>Have a code?</span><input name="code" maxlength="40" autocomplete="off" autocapitalize="characters" required></label><button class="btn alt">Unlock</button></form>'}
     <button class="btn alt" data-go="terms">Shop terms</button><p class="row between" style="margin-top:12px"><span>Language</span>${langPick()}</p>${help()}`,
 
   terms: () => `<h2>Shop terms</h2><div class="box">${S.shop.terms.map(t => `<p>${esc(t)}</p>`).join('')}</div>${S.words ? '<p class="soft">This is a translation. If anything differs, the English version applies.</p>' : ''}${help()}`,
@@ -287,6 +289,9 @@ const views = {
     <h2>Main payment QR</h2><div class="box">${s.payqr ? `<img class="qr" src="/photos/${esc(s.payqr)}" alt="Your payment QR">` : `<p>${s.paynow_id && s.paynow_name ? 'The bot is making a PayNow QR for each order, with the amount filled in.' : 'No payment QR yet. Customers can\'t order until you add one.'}</p>`}
     ${file('payqr', s.payqr ? 'Choose a picture to replace it' : 'Upload your own payment QR')}${s.payqr ? '<p class="soft">Customers type the amount and order number themselves.</p><button class="btn bad" data-do="unpic" data-arg="payqr">Remove this QR</button>' : ''}
     <p class="soft" style="margin:12px 0 0">${S.products.some(p => p.payqr) ? `Used for everything except products with their own QR: ${S.products.filter(p => p.payqr).map(p => esc(p.name)).join(', ')}.` : 'Used for every product. To give one product its own QR, open it in Manage.'}</p></div>
+    <h2>Bulk price code</h2><form id="bulkcode" class="box"><p>${s.bulk_code ? 'Only people who enter this code see your bulk prices.' : 'Bulk prices are hidden from everyone but you. Set a code to let chosen people see them.'}</p>
+    <label><span>Code, 4 to 40 characters. Leave empty to hide bulk prices from everyone.</span><input name="code" maxlength="40" autocomplete="off" value="${esc(s.bulk_code)}"></label><button class="btn">Save code</button>
+    <p class="soft" style="margin:12px 0 0">Changing the code locks out everyone who used the old one.${s.bulk_names.length ? ` Unlocked by ${s.bulk_names.length}: ${s.bulk_names.map(esc).join(', ')}.` : s.bulk_code ? ' Nobody has used it yet.' : ''}</p></form>
     <h2>Logo</h2><div class="box">${logo()}${file('logo', S.logo ? 'Choose a picture to replace it' : 'Upload your logo')}${S.logo ? '<button class="btn bad" data-do="unpic" data-arg="logo">Remove logo</button>' : ''}</div>
     <h2>Shop details</h2><form id="shop" class="box"><label><span>Line under the logo</span><input name="tagline" maxlength="80" value="${esc(d.tagline)}"></label>
     ${area('welcome', 'Welcome message in the chat', 3, s.welcome)}
@@ -343,7 +348,7 @@ const views = {
     <div class="row"><label class="grow"><span>Price ($)</span><input name="price" type="number" inputmode="decimal" step="0.01" min="0.01" required value="${p.cents ? (p.cents / 100).toFixed(2) : ''}"></label>
     <label class="grow"><span>Stock</span><input name="stock" type="number" inputmode="numeric" min="0" step="1" required value="${p.stock}"></label></div>
     ${picker(p.category)}
-    <label><span>Bulk prices, one per line, like 36 = 9.20</span><textarea name="tiers" rows="3">${p.tiers.map(t => `${t.qty} = ${(t.cents / 100).toFixed(2)}`).join('\n')}</textarea></label>
+    <label><span>Bulk prices, one per line, like 36 = 9.20. Only people with your code see them.</span><textarea name="tiers" rows="3">${p.tiers.map(t => `${t.qty} = ${(t.cents / 100).toFixed(2)}`).join('\n')}</textarea></label>
     <label><span>Description</span><textarea name="descr" rows="3" maxlength="1500">${esc(p.descr)}</textarea></label>
     <label><span>Photo${p.photo ? ' (choose one to replace the current photo)' : ''}</span><input name="photo" type="file" accept="image/jpeg,image/png,image/webp"></label>
     <label class="pick"><input type="checkbox" name="preorder" ${p.preorder ? 'checked' : ''}>Pre-order</label>
@@ -499,6 +504,8 @@ document.addEventListener('submit', e => {
     const d = take(await api('order', {items: lines().map(l => ({id: l.p.id, qty: l.n})), delivery, details: {...S.details, ...v}, expected_total: subtotal() + feeOf(method())}));
     cart = {}; saveCart(); draft = {}; view = 'order'; arg = d.order_id; scrollTo(0, 0);
   });
+  if (f.id === 'code') run(async () => { take(await api('code', v)); toast('Bulk prices unlocked'); });
+  if (f.id === 'bulkcode') keepForm(async () => { take(await api('admin/bulk-code', v)); toast(v.code.trim() ? 'Code saved' : 'Bulk prices hidden from everyone'); });
   if (f.id === 'notice') keepForm(async () => { take(await api('admin/notice', v)); toast(v.text.trim() ? 'Notice saved' : 'Notice hidden'); });
   if (f.id === 'shop') {
     const list = text => text.split('\n').map(x => x.trim()).filter(Boolean);

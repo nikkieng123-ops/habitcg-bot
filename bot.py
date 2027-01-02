@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS orders(
 CREATE INDEX IF NOT EXISTS orders_user ON orders(user_id);
 CREATE TABLE IF NOT EXISTS profiles(user_id INTEGER PRIMARY KEY, details TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS langs(user_id INTEGER PRIMARY KEY, lang TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS bulk(user_id INTEGER PRIMARY KEY, code TEXT NOT NULL, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS track(order_id INTEGER, product_id INTEGER, message_id INTEGER, PRIMARY KEY(order_id, product_id));
 """
@@ -115,6 +116,10 @@ def translate(line, lang):
 
 def order_ref(order_id):
     return f"HB{order_id:05d}"
+
+
+def clean_code(text):
+    return " ".join(str(text or "").split()).casefold()
 
 
 def unit_price(product, qty):
@@ -259,6 +264,7 @@ class Shop:
         self.config.update(json.loads(self.setting("shop") or "{}"))  # what the owner changed on the settings page
         self.http = None
         self.background = set()
+        self.code_tries = {}  # user -> times of wrong bulk price codes in the last hour
         self.pending = {}  # lists of orders waiting for the owner to tap Save
         self.refusal = ""
         self.meetups = Meetups(self.token, self.api, self.admins, self.data, self.in_language, self.open_orders,
@@ -495,6 +501,12 @@ class Shop:
             return
         elif command == "/cart":
             text, markup = "Tap below to see your cart.", self.shop_button("🛒 Open my cart", "cart")
+        elif command == "/code":
+            try:
+                self.unlock_bulk(sender, " ".join(words[1:]))
+                text, markup = "Bulk prices unlocked. You'll see them on each product.", self.shop_button()
+            except Problem as err:
+                text = err.message if len(words) > 1 else "Send /code followed by your code."
         elif command in ("/language", "/lang"):
             text, markup = "🌐 Language / 언어 / ภาษา / Ngôn ngữ / Bahasa", self.lang_menu()
         elif command == "/address":
@@ -891,14 +903,14 @@ class Shop:
                 raise Problem("Your cart isn't valid.")
             product_id = whole(line.get("id"), "An item", 1, 10**9)
             wanted[product_id] = wanted.get(product_id, 0) + whole(line.get("qty"), "A quantity", 1, 10000)
-        items, total = [], 0
+        items, total, bulk = [], 0, self.sees_bulk(user["id"])
         for product_id, qty in wanted.items():
             p = self.db.execute("SELECT * FROM products WHERE id=? AND hidden=0", (product_id,)).fetchone()
             if not p:
                 raise Problem("An item in your cart is no longer for sale. Please remove it.", 409)
             if p["stock"] < qty:
                 raise Problem(f"Only {p['stock']} left of {p['name']}.", 409)
-            price = unit_price(p, qty)
+            price = unit_price(p, qty) if bulk else p["cents"]
             items.append({"id": p["id"], "name": p["name"], "qty": qty, "cents": price})
             total += price * qty
             if method.get("only_tab") and p["category"] != method["only_tab"]:
@@ -936,6 +948,24 @@ class Shop:
 
     # ---------- What the shop page sees ----------
 
+    def sees_bulk(self, user_id):
+        """Bulk prices are for the owner and for people who entered the current code. A new code locks everyone out again."""
+        code = self.setting("bulk_code")
+        return user_id in self.admins or bool(code and self.db.execute(
+            "SELECT 1 FROM bulk WHERE user_id=? AND code=?", (user_id, code)).fetchone())
+
+    def unlock_bulk(self, user, text):
+        tries = self.code_tries[user["id"]] = [t for t in self.code_tries.get(user["id"], []) if t > time.time() - 3600]
+        if len(tries) >= 5:
+            raise Problem("Too many wrong codes. Please try again in an hour.", 429)
+        code = self.setting("bulk_code")
+        if not code or clean_code(text) != clean_code(code):
+            tries.append(time.time())
+            raise Problem("That code isn't right. Please check it and try again.")
+        name = "@" + user["username"] if user.get("username") else user.get("first_name") or str(user["id"])
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO bulk VALUES(?,?,?)", (user["id"], code, name[:80]))
+
     def own_qr(self, items):
         """The uploaded QR for these items: their own if they all share one, or else the shop's main QR."""
         found = {self.db.execute("SELECT payqr FROM products WHERE id=?", (i["id"],)).fetchone()["payqr"] for i in items}
@@ -964,18 +994,21 @@ class Shop:
         self.expire()
         admin = user["id"] in self.admins
         rows = self.db.execute("SELECT * FROM products WHERE hidden=0 OR (? AND hidden=1) ORDER BY id DESC", (admin,))
-        products = [{**dict(r), "tiers": json.loads(r["tiers"])} for r in rows]
+        bulk = self.sees_bulk(user["id"])  # without the code, bulk prices never leave the server
+        products = [{**dict(r), "tiers": json.loads(r["tiers"]) if bulk else []} for r in rows]
         profile = self.db.execute("SELECT details FROM profiles WHERE user_id=?", (user["id"],)).fetchone()
         orders = self.db.execute("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 50", (user["id"],))
         lang = self.lang(user["id"], user.get("language_code"))
-        view = {"lang": lang, "langs": LANGS, "words": WORDS.get(lang), "shop": {k: self.config[k] for k in ("name", "tagline", "delivery", "hold_minutes", "deposit_percent", "terms")},
+        view = {"lang": lang, "langs": LANGS, "words": WORDS.get(lang), "bulk": bulk, "shop": {k: self.config[k] for k in ("name", "tagline", "delivery", "hold_minutes", "deposit_percent", "terms")},
                 "notice": self.setting("notice"), "logo": self.setting("logo"), "categories": self.categories(),
                 "support": self.config["support"], "now": int(time.time()), "admin": admin, "products": products,
                 "details": json.loads(profile[0]) if profile else {},
                 "orders": [self.order_view(o) for o in orders]}
         if admin:
             view["settings"] = {**{k: self.config[k] for k in ("welcome", "categories", "paynow_id", "paynow_name")},
-                                "payqr": self.setting("payqr")}
+                                "payqr": self.setting("payqr"), "bulk_code": self.setting("bulk_code"),
+                                "bulk_names": [r["name"] for r in self.db.execute(
+                                    "SELECT name FROM bulk WHERE code=? ORDER BY name COLLATE NOCASE", (self.setting("bulk_code"),))]}
             view["tracker"] = self.tracker()
             view["admin_orders"] = [self.order_view(o, True) for o in self.db.execute(
                 "SELECT * FROM orders WHERE status IN('review','review2','deposit','paid') "
@@ -1242,6 +1275,23 @@ async def post_product(request):
 async def post_products(request):
     shop, user = signed_in(request, admin=True)
     shop.add_products((await read_json(request)).get("items"))
+    return web.json_response(shop.state(user))
+
+
+@routes.post("/api/code")
+async def post_code(request):
+    shop, user = signed_in(request)
+    shop.unlock_bulk(user, (await read_json(request)).get("code"))
+    return web.json_response(shop.state(user))
+
+
+@routes.post("/api/admin/bulk-code")
+async def post_bulk_code(request):
+    shop, user = signed_in(request, admin=True)
+    code = " ".join(str((await read_json(request)).get("code") or "").split())
+    if code and not 4 <= len(code) <= 40:
+        raise Problem("Use a code with 4 to 40 characters.")
+    shop.save_setting("bulk_code", code)
     return web.json_response(shop.state(user))
 
 

@@ -38,6 +38,7 @@ The shop refuses orders until both PayNow settings are filled in.
 - **Balance:** the customer pays it from their Orders tab and uploads another screenshot for you to approve. If they pay in cash, open the order in Manage and tap **Balance received**. Only then can you mark it sent. Rejecting a balance screenshot keeps the order open.
 - **Products:** in the Manage tab, add one, paste a whole list with **Add a list**, edit or remove them. **Remove all sold out** clears everything at zero stock, except items held in an open order.
 - **Tabs:** pick a tab on each product, or type a new name to make one. A tab shows once a product uses it. **Add a list** puts the whole list under one tab.
+- **Bulk prices:** set them on each product. Customers only see them after entering your code, which you set in **Shop settings**. They enter it in Profile, or send `/code` and the code to the bot. Changing the code locks out everyone who used the old one.
 - **Payment QR:** the main QR is in **Shop settings**. To give one product its own, open the product in Manage and upload it there. An order that mixes QRs shows the main one.
 - **Shop notice:** the message at the top of the shop. Edit it in the Manage tab.
 - **Invoices:** sent to the customer when they order and again when you approve payment. They can also send `/invoice` or `/history`, or look in the Orders tab.
