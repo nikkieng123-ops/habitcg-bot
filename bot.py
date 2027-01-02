@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -30,7 +31,7 @@ CREATE TABLE IF NOT EXISTS products(
   cents INTEGER NOT NULL, stock INTEGER NOT NULL DEFAULT 0, sold INTEGER NOT NULL DEFAULT 0,
   preorder INTEGER NOT NULL DEFAULT 0, eta TEXT NOT NULL DEFAULT '',
   tiers TEXT NOT NULL DEFAULT '[]', photo TEXT NOT NULL DEFAULT '',
-  hidden INTEGER NOT NULL DEFAULT 0);
+  hidden INTEGER NOT NULL DEFAULT 0, category TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS orders(
   id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, username TEXT NOT NULL,
   status TEXT NOT NULL, items TEXT NOT NULL, fee INTEGER NOT NULL, total INTEGER NOT NULL,
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS orders(
   expires INTEGER NOT NULL, proof TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS orders_user ON orders(user_id);
 CREATE TABLE IF NOT EXISTS profiles(user_id INTEGER PRIMARY KEY, details TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 # An order goes unpaid > review > deposit > review2 > paid > done.
@@ -138,6 +140,9 @@ def paynow_payload(proxy, name, cents, ref):
     return f"{text}{crc:04X}"
 
 
+PAYNOW_ID = re.compile(r"\+\d{8,15}|[0-9A-Za-z]{9,10}")  # a mobile with country code, or a UEN
+
+
 def image_type(data):
     if data[:3] == b"\xff\xd8\xff":
         return "jpg"
@@ -176,21 +181,23 @@ class Shop:
         self.token = env["BOT_TOKEN"]
         self.url = env["PUBLIC_URL"].rstrip("/")
         self.admins = {int(x) for x in env.get("ADMIN_IDS", "").replace(" ", "").split(",") if x}
-        self.paynow_id = env.get("PAYNOW_ID", "").replace(" ", "")
-        self.paynow_name = env.get("PAYNOW_NAME", "").strip()
-        self.support = env.get("SUPPORT_USERNAME", "").strip().lstrip("@")
         self.updates_chats = [int(x) for x in env.get("UPDATES_CHAT_ID", "").replace(" ", "").split(",") if x]
         self.api = env.get("TELEGRAM_API", "https://api.telegram.org").rstrip("/")
         self.config = json.loads((HERE / "shop.json").read_text(encoding="utf-8"))
         percent = self.config["deposit_percent"]
         if not isinstance(percent, int) or not 0 <= percent <= 100:
             raise SystemExit("deposit_percent in shop.json must be a whole number from 0 to 100.")
+        self.config.update(paynow_id=env.get("PAYNOW_ID", "").replace(" ", ""), paynow_name=env.get("PAYNOW_NAME", "").strip(),
+                           support=env.get("SUPPORT_USERNAME", "").strip().lstrip("@"))
         self.data = Path(env.get("DATA_DIR", HERE / "data"))
         for folder in ("photos", "proofs"):
             (self.data / folder).mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.data / "shop.db")
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        if "category" not in {row["name"] for row in self.db.execute("PRAGMA table_info(products)")}:
+            self.db.execute("ALTER TABLE products ADD COLUMN category TEXT NOT NULL DEFAULT ''")  # older shops
+        self.config.update(json.loads(self.setting("shop") or "{}"))  # what the owner changed on the settings page
         self.http = None
         self.background = set()
         if not self.db.execute("SELECT 1 FROM products").fetchone():
@@ -201,9 +208,9 @@ class Shop:
         with self.db:
             for p in samples:
                 self.db.execute(
-                    "INSERT INTO products(name,descr,cents,stock,preorder,eta,tiers) VALUES(?,?,?,?,?,?,?)",
+                    "INSERT INTO products(name,descr,cents,stock,preorder,eta,tiers,category) VALUES(?,?,?,?,?,?,?,?)",
                     (p["name"], p["descr"], p["cents"], p["stock"], int(bool(p.get("eta"))),
-                     p.get("eta", ""), json.dumps(p.get("tiers", []))))
+                     p.get("eta", ""), json.dumps(p.get("tiers", [])), p.get("category", "")))
 
     # ---------- Telegram ----------
 
@@ -235,12 +242,23 @@ class Shop:
         self.background.add(task)
         task.add_done_callback(self.background.discard)
 
-    def shop_button(self, text="🛍 Open the shop"):
-        return {"inline_keyboard": [[{"text": text, "web_app": {"url": self.url}}]]}
+    def page_button(self, text, view=""):
+        """A button that opens the shop, on a given page if asked."""
+        return {"text": text, "web_app": {"url": f"{self.url}/?view={view}" if view else self.url}}
+
+    def shop_button(self, text="🛍 Open the shop", view=""):
+        return {"inline_keyboard": [[self.page_button(text, view)]]}
+
+    def menu(self):
+        return {"inline_keyboard": [
+            [self.page_button("🛍 Open the shop")],
+            [self.page_button("🛒 Cart", "cart"), self.page_button("💳 Pay now", "pay")],
+            [self.page_button("🏠 Address", "profile"), {"text": "📜 History", "callback_data": "m:history"}],
+            [{"text": "🧾 My invoice", "callback_data": "m:invoice"}, self.page_button("📋 Shop terms", "terms")]]}
 
     async def tell(self, user_id, text):
         await self.call("sendMessage", chat_id=user_id, text=text,
-                        reply_markup=self.shop_button("View my orders"))
+                        reply_markup=self.shop_button("View my orders", "orders"))
 
     def order_text(self, order):
         details = json.loads(order["details"])
@@ -279,9 +297,9 @@ class Shop:
 
     async def send_invoice(self, order_id):
         order = self.order(order_id)
-        button = "Pay now" if order["status"] in ("unpaid", "deposit") else "View my orders"
+        button = ("💳 Pay now", "pay") if order["status"] in ("unpaid", "deposit") else ("View my orders", "orders")
         await self.call("sendMessage", chat_id=order["user_id"], text=self.invoice_text(order),
-                        reply_markup=self.shop_button(button))
+                        reply_markup=self.shop_button(*button))
 
     def totals(self):
         found = {status: [0, 0] for status in OPEN_STATUSES}
@@ -352,17 +370,34 @@ class Shop:
             await self.on_invoice(chat, words[1] if len(words) > 1 else "")
             return
         elif command == "/history":
-            rows = self.db.execute("SELECT * FROM orders WHERE user_id=? AND status IN('deposit','review2','paid','done') "
-                                   "ORDER BY id DESC LIMIT 20", (chat,)).fetchall()
-            text = "Your past purchases:\n" + "\n".join(
-                f"{order_ref(o['id'])}: {money(o['total'])}, {STATUS_TEXT[o['status']]}" for o in rows
-            ) + "\n\nFor an invoice, send /invoice and the order number." if rows else "No past purchases yet."
-            markup = self.shop_button("View my orders")
+            await self.on_history(chat)
+            return
+        elif command == "/cart":
+            text, markup = "Tap below to see your cart.", self.shop_button("🛒 Open my cart", "cart")
+        elif command == "/address":
+            text, markup = self.address_text(chat), self.shop_button("🏠 Change my address", "profile")
         else:
-            text, markup = self.config["welcome"], self.shop_button()
-            if self.support:
-                text += f"\n\nQuestions? Message @{self.support}"
+            text, markup = self.config["welcome"], self.menu()
+            text += ("\n\n/cart: See your cart\n/invoice: Get your latest invoice"
+                     "\n/address: Your delivery address\n/history: Your past purchases")
+            if self.config["support"]:
+                text += f"\n\nQuestions? Message @{self.config['support']}"
         await self.call("sendMessage", chat_id=chat, text=text, **({"reply_markup": markup} if markup else {}))
+
+    def address_text(self, user_id):
+        row = self.db.execute("SELECT details FROM profiles WHERE user_id=?", (user_id,)).fetchone()
+        details = json.loads(row["details"]) if row else {}
+        if not details.get("address"):
+            return "You haven't saved a delivery address yet."
+        return "Your saved address:\n" + "\n".join(details[f] for f in DETAIL_FIELDS if details.get(f))
+
+    async def on_history(self, user_id):
+        rows = self.db.execute("SELECT * FROM orders WHERE user_id=? AND status IN('deposit','review2','paid','done') "
+                               "ORDER BY id DESC LIMIT 20", (user_id,)).fetchall()
+        text = "Your past purchases:\n" + "\n".join(
+            f"{order_ref(o['id'])}: {money(o['total'])}, {STATUS_TEXT[o['status']]}" for o in rows
+        ) + "\n\nFor an invoice, send /invoice and the order number." if rows else "No past purchases yet."
+        await self.call("sendMessage", chat_id=user_id, text=text, reply_markup=self.shop_button("View my orders", "orders"))
 
     async def on_invoice(self, user_id, ref):
         number = ref.upper().removeprefix("HB")
@@ -379,6 +414,11 @@ class Shop:
                             else "You have no invoices yet.", reply_markup=self.shop_button())
 
     async def on_button(self, query):
+        if query.get("data") in ("m:history", "m:invoice"):  # the customer menu, always about the person who tapped
+            await self.call("answerCallbackQuery", callback_query_id=query["id"])
+            user_id = query["from"]["id"]
+            await (self.on_history(user_id) if query["data"] == "m:history" else self.on_invoice(user_id, ""))
+            return
         answer = "You can't do that."
         if query["from"]["id"] in self.admins:
             try:
@@ -402,7 +442,9 @@ class Shop:
     async def poll(self):
         await self.call("setMyCommands", commands=[
             {"command": "start", "description": "Open the shop"},
+            {"command": "cart", "description": "See your cart"},
             {"command": "invoice", "description": "Your latest invoice"},
+            {"command": "address", "description": "Your delivery address"},
             {"command": "history", "description": "Your past purchases"}])
         await self.call("setChatMenuButton", menu_button={
             "type": "web_app", "text": "Shop", "web_app": {"url": self.url}})
@@ -494,7 +536,7 @@ class Shop:
 
     def place_order(self, user, body):
         self.expire()
-        if not (self.paynow_id and self.paynow_name):
+        if not (self.setting("payqr") or self.config["paynow_id"] and self.config["paynow_name"]):
             raise Problem("The shop isn't taking orders yet: payment details haven't been set up.", 503)
         if self.db.execute("SELECT 1 FROM orders WHERE user_id=? AND status='unpaid'", (user["id"],)).fetchone():
             raise Problem("You have an unpaid order. Pay or cancel it first.", 409)
@@ -514,7 +556,7 @@ class Shop:
                 raise Problem("Your cart isn't valid.")
             product_id = whole(line.get("id"), "An item", 1, 10**9)
             wanted[product_id] = wanted.get(product_id, 0) + whole(line.get("qty"), "A quantity", 1, 10000)
-        items, total = [], method["fee_cents"]
+        items, total = [], 0
         for product_id, qty in wanted.items():
             p = self.db.execute("SELECT * FROM products WHERE id=? AND hidden=0", (product_id,)).fetchone()
             if not p:
@@ -524,6 +566,11 @@ class Shop:
             price = unit_price(p, qty)
             items.append({"id": p["id"], "name": p["name"], "qty": qty, "cents": price})
             total += price * qty
+            if method.get("only_tab") and p["category"] != method["only_tab"]:
+                raise Problem(f"{method['label']} is for {method['only_tab']} only. Please choose another way to get your order.")
+        per = method.get("per_items") or 0  # the fee repeats for every this many items
+        fee = method["fee_cents"] * (-(-sum(wanted.values()) // per) if per else 1)
+        total += fee
         if body.get("expected_total") != total:
             raise Problem("A price has changed. Please check the new total and try again.", 409)
         percent = self.config["deposit_percent"]
@@ -535,7 +582,7 @@ class Shop:
             order_id = self.db.execute(
                 "INSERT INTO orders(user_id,username,status,items,fee,total,deposit,delivery,details,created,expires)"
                 " VALUES(?,?,'unpaid',?,?,?,?,?,?,?,?)",
-                (user["id"], user.get("username", ""), json.dumps(items), method["fee_cents"], total, deposit,
+                (user["id"], user.get("username", ""), json.dumps(items), fee, total, deposit,
                  method["label"], json.dumps(details), now, now + self.config["hold_minutes"] * 60)).lastrowid
             self.save_details(user["id"], details)
         self.later(self.send_invoice(order_id))
@@ -561,9 +608,14 @@ class Shop:
                         has_proof=bool(order["proof"]))
         elif order["status"] in ("unpaid", "deposit"):
             pay_ref = view["ref"] + ("B" if order["status"] == "deposit" else "")  # B marks the balance
-            code = segno.make(paynow_payload(self.paynow_id, self.paynow_name, amount_due(order), pay_ref), error="m")
-            view.update(pay_ref=pay_ref, qr=code.svg_data_uri(scale=6, border=3, light="#fff"),
-                        paynow_id=self.paynow_id, paynow_name=self.paynow_name)
+            to, name, own = self.config["paynow_id"], self.config["paynow_name"], self.setting("payqr")
+            if own:  # the owner's own QR picture: the customer types the amount
+                qr = f"/photos/{own}"
+            elif to and name:
+                qr = segno.make(paynow_payload(to, name, amount_due(order), pay_ref), error="m").svg_data_uri(scale=6, border=3, light="#fff")
+            else:
+                qr = ""
+            view.update(pay_ref=pay_ref, qr=qr, own_qr=bool(own), paynow_id=to, paynow_name=name)
         return view
 
     def state(self, user):
@@ -574,14 +626,81 @@ class Shop:
         profile = self.db.execute("SELECT details FROM profiles WHERE user_id=?", (user["id"],)).fetchone()
         orders = self.db.execute("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 50", (user["id"],))
         view = {"shop": {k: self.config[k] for k in ("name", "tagline", "delivery", "hold_minutes", "deposit_percent", "terms")},
-                "support": self.support, "now": int(time.time()), "admin": admin, "products": products,
+                "notice": self.setting("notice"), "logo": self.setting("logo"), "categories": self.categories(),
+                "support": self.config["support"], "now": int(time.time()), "admin": admin, "products": products,
                 "details": json.loads(profile[0]) if profile else {},
                 "orders": [self.order_view(o) for o in orders]}
         if admin:
+            view["settings"] = {**{k: self.config[k] for k in ("welcome", "categories", "paynow_id", "paynow_name")},
+                                "payqr": self.setting("payqr")}
+            view["tracker"] = self.tracker()
             view["admin_orders"] = [self.order_view(o, True) for o in self.db.execute(
                 "SELECT * FROM orders WHERE status IN('review','review2','deposit','paid') "
                 "ORDER BY status IN('review','review2') DESC, status='paid' DESC, id")]
         return view
+
+    def tracker(self):
+        """Every product with its own list of orders, oldest first. New products join by themselves."""
+        found = {p["id"]: {"id": p["id"], "name": p["name"], "stock": p["stock"], "hidden": p["hidden"], "orders": []}
+                 for p in self.db.execute("SELECT id,name,stock,hidden FROM products ORDER BY id DESC")}
+        for o in self.db.execute("SELECT * FROM (SELECT * FROM orders WHERE status IN('unpaid','review','deposit','review2','paid','done') "
+                                 "ORDER BY id DESC LIMIT 1000) ORDER BY id"):
+            for item in json.loads(o["items"]):
+                if item["id"] in found:
+                    found[item["id"]]["orders"].append({
+                        "id": o["id"], "ref": order_ref(o["id"]), "status": o["status"], "qty": item["qty"], "created": o["created"],
+                        "who": "@" + o["username"] if o["username"] else json.loads(o["details"]).get("name", "")})
+        return [p for p in found.values() if p["orders"] or not p["hidden"]]
+
+    def categories(self):
+        """The shop's tabs: those in shop.json first, then any others the owner has typed."""
+        found = list(self.config.get("categories", []))
+        for row in self.db.execute("SELECT DISTINCT category FROM products WHERE hidden<2 AND category<>'' ORDER BY category"):
+            if row["category"].lower() not in {c.lower() for c in found}:
+                found.append(row["category"])
+        return found
+
+    def setting(self, key):
+        row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else ""
+
+    def save_setting(self, key, value):
+        with self.db:
+            self.db.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+
+    def save_shop(self, body):
+        """The settings page. Saved in the database, on top of shop.json."""
+        def line(key, size):
+            return " ".join(str(body.get(key) or "").split())[:size]
+
+        def lines(key, count, size):
+            found = body.get(key) if isinstance(body.get(key), list) else []
+            return list(dict.fromkeys(str(x).strip()[:size] for x in found if str(x).strip()))[:count]
+
+        new = {"tagline": line("tagline", 80), "welcome": str(body.get("welcome") or "").strip()[:800],
+               "deposit_percent": whole(body.get("deposit_percent"), "The deposit", 0, 100),
+               "hold_minutes": whole(body.get("hold_minutes"), "The time to pay", 5, 1440),
+               "categories": lines("categories", 20, 30), "terms": lines("terms", 40, 600), "delivery": [],
+               "paynow_id": line("paynow_id", 20).replace(" ", ""), "paynow_name": line("paynow_name", 25),
+               "support": line("support", 40).lstrip("@")}
+        for i, d in enumerate(body.get("delivery") if isinstance(body.get("delivery"), list) else []):
+            label = " ".join(str(d.get("label") or "").split())[:60] if isinstance(d, dict) else ""
+            if not label:
+                raise Problem("Each delivery option needs a name.")
+            only = " ".join(str(d.get("only_tab") or "").split())[:30]
+            only = next((c for c in new["categories"] if c.lower() == only.lower()), only)
+            if only and only not in new["categories"]:
+                raise Problem(f"{label} is limited to the tab {only}, but that isn't in your list of tabs.")
+            new["delivery"].append({"only_tab": only, "per_items": whole(d.get("per_items", 0), "Items per fee", 0, 10000), "id": f"d{i}-{label.lower()}", "label": label, "needs_address": bool(d.get("needs_address")),
+                                    "fee_cents": whole(d.get("fee_cents"), "A delivery fee", 0, 10**6)})
+        if not new["welcome"]:
+            raise Problem("The welcome message can't be empty.")
+        if not 1 <= len(new["delivery"]) <= 10:
+            raise Problem("Add between 1 and 10 delivery options.")
+        if new["paynow_id"] and not PAYNOW_ID.fullmatch(new["paynow_id"]):
+            raise Problem("The PayNow number should be a mobile like +6591234567 or a UEN.")
+        self.save_setting("shop", json.dumps(new))
+        self.config.update(new)
 
     def check_product(self, body):
         name = str(body.get("name") or "").strip()[:120]
@@ -597,14 +716,16 @@ class Shop:
         if any(t["cents"] >= cents for t in tiers):
             raise Problem("Bulk prices must be lower than the normal price.")
         change = whole(body.get("stock_change", 0), "The stock", -10**6, 10**6)
+        category = " ".join(str(body.get("category") or "").split())[:30]
+        category = next((c for c in self.categories() if c.lower() == category.lower()), category)
         values = (name, str(body.get("descr") or "").strip()[:1500], cents, int(bool(body.get("preorder"))),
-                  str(body.get("eta") or "").strip()[:40], json.dumps(tiers), int(bool(body.get("hidden"))))
+                  str(body.get("eta") or "").strip()[:40], json.dumps(tiers), int(bool(body.get("hidden"))), category)
         return values, change
 
     def insert_product(self, body):
         values, change = self.check_product(body)
         return self.db.execute(
-            "INSERT INTO products(name,descr,cents,preorder,eta,tiers,hidden,stock) VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO products(name,descr,cents,preorder,eta,tiers,hidden,category,stock) VALUES(?,?,?,?,?,?,?,?,?)",
             values + (max(0, change),)).lastrowid
 
     def save_product(self, body):
@@ -614,7 +735,7 @@ class Shop:
             product_id = whole(body["id"], "The product", 1, 10**9)
             values, change = self.check_product(body)
             done = self.db.execute(
-                "UPDATE products SET name=?,descr=?,cents=?,preorder=?,eta=?,tiers=?,hidden=?,"
+                "UPDATE products SET name=?,descr=?,cents=?,preorder=?,eta=?,tiers=?,hidden=?,category=?,"
                 "stock=MAX(0,stock+?) WHERE id=? AND hidden<2", values + (change, product_id))
             if not done.rowcount:
                 raise Problem("Product not found.", 404)
@@ -768,6 +889,32 @@ async def post_product(request):
 async def post_products(request):
     shop, user = signed_in(request, admin=True)
     shop.add_products((await read_json(request)).get("items"))
+    return web.json_response(shop.state(user))
+
+
+@routes.post("/api/admin/notice")
+async def post_notice(request):
+    shop, user = signed_in(request, admin=True)
+    shop.save_setting("notice", str((await read_json(request)).get("text") or "").strip()[:200])
+    return web.json_response(shop.state(user))
+
+
+@routes.post("/api/admin/shop")
+async def post_shop(request):
+    shop, user = signed_in(request, admin=True)
+    shop.save_shop(await read_json(request))
+    return web.json_response(shop.state(user))
+
+
+@routes.post("/api/admin/picture/{key:logo|payqr}")
+async def post_picture(request):
+    shop, user = signed_in(request, admin=True)
+    name = ""
+    if request.query.get("remove") != "1":
+        data, kind = await read_picture(request)
+        name = f"{secrets.token_hex(12)}.{kind}"
+        (shop.data / "photos" / name).write_bytes(data)
+    shop.save_setting(request.match_info["key"], name)
     return web.json_response(shop.state(user))
 
 
