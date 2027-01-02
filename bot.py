@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS orders(
 CREATE INDEX IF NOT EXISTS orders_user ON orders(user_id);
 CREATE TABLE IF NOT EXISTS profiles(user_id INTEGER PRIMARY KEY, details TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS track(order_id INTEGER, product_id INTEGER, message_id INTEGER, PRIMARY KEY(order_id, product_id));
 """
 
 # An order goes unpaid > review > deposit > review2 > paid > done.
@@ -61,6 +62,8 @@ UPDATE_TITLES = {"unpaid": "🆕 NEW ORDER, waiting for payment", "review": "�
                  "rejected": "❌ PAYMENT REJECTED, order cancelled", "expired": "⌛ NOT PAID IN TIME, order cancelled",
                  "cancelled": "🚫 CUSTOMER CANCELLED, not paid",
                  "refused": "🚫 YOU CANCELLED, settle the deposit with the customer"}
+TRACK_ICONS = {"review": "🔎", "deposit": "💰", "review2": "🔎", "paid": "✅", "done": "📦"}
+TRACK_PAUSE = 3  # seconds between orders: Telegram allows about 20 messages a minute in a group
 
 # action -> {status it starts from: new status}
 TRANSITIONS = {
@@ -197,9 +200,13 @@ class Shop:
         self.db.executescript(SCHEMA)
         if "category" not in {row["name"] for row in self.db.execute("PRAGMA table_info(products)")}:
             self.db.execute("ALTER TABLE products ADD COLUMN category TEXT NOT NULL DEFAULT ''")  # older shops
+        for table, column in (("products", "topic INTEGER NOT NULL DEFAULT 0"), ("orders", "tracked TEXT NOT NULL DEFAULT ''")):
+            if column.split()[0] not in {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")  # for the tracking group
         self.config.update(json.loads(self.setting("shop") or "{}"))  # what the owner changed on the settings page
         self.http = None
         self.background = set()
+        self.refusal = ""
         if not self.db.execute("SELECT 1 FROM products").fetchone():
             self.add_samples()
 
@@ -233,6 +240,7 @@ class Shop:
             return None
         if not answer.get("ok"):
             log.warning("Telegram %s refused: %s", method, answer.get("description"))
+            self.refusal = str(answer.get("description"))
             return None
         return answer["result"]
 
@@ -265,7 +273,7 @@ class Shop:
         who = f"@{order['username']}" if order["username"] else f"user {order['user_id']}"
         lines = [f"Order {order_ref(order['id'])} from {who}", ""]
         lines += [f"{i['qty']} x {i['name']} @ {money(i['cents'])}" for i in json.loads(order["items"])]
-        lines += ["", f"Total: {money(order['total'])}", f"{order['delivery']} ({money(order['fee'])})"]
+        lines += ["", f"Total: {money(order['total'])}", order["delivery"] + (f" ({money(order['fee'])})" if order["fee"] else "")]
         if order["deposit"] < order["total"]:
             lines += [f"Deposit: {money(order['deposit'])}", f"Balance: {money(order['total'] - order['deposit'])}"]
         lines += [details[f] for f in DETAIL_FIELDS if details.get(f)]
@@ -288,7 +296,7 @@ class Shop:
                   for i in items[:30]]
         if len(items) > 30:
             lines.append(f"...and {len(items) - 30} more, listed in the shop")
-        lines += [f"{order['delivery']}: {money(order['fee'])}", "", f"TOTAL: {money(order['total'])}"]
+        lines += [order["delivery"] + (f": {money(order['fee'])}" if order["fee"] else ""), "", f"TOTAL: {money(order['total'])}"]
         if order["deposit"] < order["total"] and order["status"] not in ("rejected", "expired", "cancelled"):
             lines += [f"Deposit: {money(order['deposit'])}", f"Balance: {money(order['total'] - order['deposit'])}",
                       f"Paid so far: {money(paid_so_far(order))}"]
@@ -364,6 +372,8 @@ class Shop:
             text = f"Your Telegram ID is {chat}" if private else f"This chat's ID is {chat}"
         elif command == "/summary" and sender.get("id") in self.admins and (private or chat in self.updates_chats):
             text = self.summary()
+        elif command == "/track" and sender.get("id") in self.admins:
+            text = await self.on_track(message["chat"], private, words[1:] == ["off"])
         elif not private:
             return
         elif command == "/invoice":
@@ -461,6 +471,76 @@ class Shop:
                     await self.on_update(update)
                 except Exception:
                     log.exception("Could not handle an update")
+
+    # ---------- The tracking group: one topic per product, one message per order ----------
+
+    async def on_track(self, chat, private, off):
+        if off:
+            self.save_setting("track_chat", "")
+            return "Tracking is off. Send /track in a group to start again."
+        if private:
+            return ("To track orders by product:\n1. Make a new private group just for you.\n2. In the group's settings, turn on Topics.\n"
+                    "3. Add this bot and make it an admin with Manage Topics on.\n4. Send /track in that group.")
+        if not chat.get("is_forum"):
+            return "First turn on Topics in this group's settings, then send /track again."
+        me = await self.call("getChatMember", chat_id=chat["id"], user_id=int(self.token.split(":")[0]))
+        if not me or not me.get("can_manage_topics"):
+            return "First make me an admin of this group with Manage Topics on, then send /track again."
+        if self.setting("track_chat") != str(chat["id"]):
+            with self.db:  # a new group: post the open orders, and leave out the finished ones
+                self.db.execute("DELETE FROM track")
+                self.db.execute("UPDATE products SET topic=0")
+                self.db.execute("UPDATE orders SET tracked=CASE WHEN status IN('review','deposit','review2','paid') THEN '' ELSE status END "
+                                "WHERE status<>'unpaid'")
+            self.save_setting("track_chat", str(chat["id"]))
+        return ("Tracking is on. Each product gets its own topic when its first paid order comes in, and each order is one message "
+                "that updates itself. Customer names show here, so keep this group private.")
+
+    async def track_loop(self):
+        while True:
+            try:
+                if chat := self.setting("track_chat"):
+                    for order in self.db.execute(
+                            "SELECT * FROM orders WHERE tracked<>status AND (tracked<>'' OR status IN('review','deposit','review2','paid','done')) "
+                            "ORDER BY id LIMIT 20").fetchall():
+                        if not await self.track(int(chat), order):
+                            await asyncio.sleep(30)  # Telegram is busy or unreachable: nothing is lost, try again
+                            break
+                        await asyncio.sleep(TRACK_PAUSE)
+            except Exception:
+                log.exception("Could not update the tracking group")
+            await asyncio.sleep(2)
+
+    async def track(self, chat, order):
+        for item in json.loads(order["items"]):
+            text = (f"{TRACK_ICONS.get(order['status'], '❌')} {STATUS_TEXT[order['status']]}\n{item['qty']} x {item['name']}\n"
+                    f"{self.customer(order)}\n{order_ref(order['id'])}, {order['delivery']}")
+            key = (order["id"], item["id"])
+            posted = self.db.execute("SELECT message_id FROM track WHERE order_id=? AND product_id=?", key).fetchone()
+            if posted:
+                done = await self.call("editMessageText", chat_id=chat, message_id=posted["message_id"], text=text)
+                if not done and "not modified" not in self.refusal and "not found" not in self.refusal:
+                    return False
+                continue
+            topic = self.db.execute("SELECT topic FROM products WHERE id=?", (item["id"],)).fetchone()["topic"]
+            sent = topic and await self.call("sendMessage", chat_id=chat, message_thread_id=topic, text=text)
+            if not sent:
+                if topic and "thread not found" not in self.refusal:
+                    return False
+                made = await self.call("createForumTopic", chat_id=chat, name=item["name"][:128])
+                if not made:
+                    return False
+                topic = made["message_thread_id"]
+                with self.db:
+                    self.db.execute("UPDATE products SET topic=? WHERE id=?", (topic, item["id"]))
+                sent = await self.call("sendMessage", chat_id=chat, message_thread_id=topic, text=text)
+                if not sent:
+                    return False
+            with self.db:
+                self.db.execute("INSERT INTO track VALUES(?,?,?)", (*key, sent["message_id"]))
+        with self.db:
+            self.db.execute("UPDATE orders SET tracked=? WHERE id=?", (order["status"], order["id"]))
+        return True
 
     # ---------- Orders ----------
 
@@ -968,7 +1048,8 @@ async def get_proof(request):
 async def lifespan(app):
     shop = app[SHOP]
     shop.http = aiohttp.ClientSession()
-    jobs = [asyncio.create_task(shop.poll()), asyncio.create_task(shop.expire_loop())]
+    jobs = [asyncio.create_task(shop.poll()), asyncio.create_task(shop.expire_loop()),
+            asyncio.create_task(shop.track_loop())]
     yield
     for job in jobs:
         job.cancel()
