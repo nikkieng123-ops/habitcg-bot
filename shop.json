@@ -7,7 +7,8 @@
   "categories": ["Sealed Product", "Loose Packs", "Singles"],
   "delivery": [
     {"id": "meetup", "label": "Meetup", "fee_cents": 0, "needs_address": false},
-    {"id": "mail", "label": "SmartPac tracked mail", "fee_cents": 300, "needs_address": true, "only_tab": "Loose Packs", "per_items": 10}
+    {"id": "mail", "label": "SmartPac tracked mail", "fee_cents": 300, "needs_address": true, "only_tab": "Loose Packs", "per_items": 10},
+    {"id": "lalamove", "label": "Lalamove (you pay the delivery fee)", "fee_cents": 0, "needs_address": true}
   ],
   "terms": [
     "Your items are held for 10 minutes. Unpaid orders are cancelled and the items go back on sale.",
